@@ -356,6 +356,211 @@ static void pl_planar_tests(pl_gpu gpu)
     pl_tex_destroy(gpu, &tex);
 }
 
+// A one-pixel highlight must not be visible to the detector only at a
+// particular phase of the sampling grid.
+static void pl_cb1_chroma_tests(pl_gpu gpu, bool top_left)
+{
+    if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430))
+        return;
+
+    pl_fmt yfmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+    pl_fmt uvfmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+    pl_fmt rgba = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_RENDERABLE);
+    if (!yfmt || !uvfmt || !rgba)
+        return;
+
+    // Opposite edges on Cb and Cr, followed by a rounded peak and a clamped border.
+    enum { W = 8, H = 32 };
+    static const int input[] = {256,256,256,256,256,768,768,768,768,768,512,725,782,688,406,262};
+    static const int half12[] = {1024,1024,1024,1024,2048,3072,3072,3072,3072,2471,2325,3148,3056,2205,1220,1048};
+    static const int half10[] = {256,256,256,256,512,768,768,768,768,618,581,787,764,551,305,262};
+    // Frozen quarter-phase results for LEFT. The two 12-bit channels
+    // both round up on the half-code tie at row 19.
+    static const int left10[H] = {
+        256,256,256,256,256,256,256,256,256,366,658,768,768,768,768,766,
+        764,768,768,705,550,534,663,760,783,773,730,624,474,353,283,262,
+    };
+    static const int left12[H][2] = {
+        {1024,3072},{1024,3072},{1024,3072},{1024,3072},{1024,3072},{1024,3072},
+        {1024,3072},{1024,3072},{1024,3072},{1464,2632},{2632,1464},{3072,1024},
+        {3072,1024},{3072,1024},{3072,1024},{3064,1032},{3056,1040},{3072,1024},
+        {3072,1024},{2821,1276},{2202,1894},{2135,1961},{2652,1444},{3041,1055},
+        {3134,962},{3092,1004},{2919,1177},{2498,1598},{1897,2199},{1414,2682},
+        {1131,2965},{1048,3048},
+    };
+    uint16_t y[W * H], uv[W * H / 2];
+    for (int i = 0; i < W * H; i++)
+        y[i] = 512 << 6;
+    for (int i = 0; i < W * H / 2; i += 2) {
+        uv[i] = input[i / W] << 6;
+        uv[i + 1] = (1024 - input[i / W]) << 6;
+    }
+
+    struct pl_frame src = {
+        .num_planes = 2, .crop = {0, 0, W, H},
+        .repr = {.sys = PL_COLOR_SYSTEM_BT_2020_NC, .levels = PL_COLOR_LEVELS_LIMITED,
+                 .bits = {.sample_depth = 16, .color_depth = 10, .bit_shift = 6}},
+        .color = pl_color_space_hdr10,
+        .planes = {
+            {.components = 1, .texture = pl_tex_create(gpu, pl_tex_params(
+                .w = W, .h = H, .format = yfmt, .sampleable = true, .initial_data = y))},
+            {.components = 2, .component_mapping = {1, 2}, .shift_x = -0.5f,
+             .shift_y = top_left ? -0.5f : 0.0f,
+             .texture = pl_tex_create(gpu, pl_tex_params(.w = W/2, .h = H/2,
+                .format = uvfmt, .sampleable = true, .initial_data = uv))},
+        },
+    };
+    struct pl_frame dst = {
+        .num_planes = 1, .crop = {0, 0, W, H},
+        .repr = pl_color_repr_rgb, .color = src.color,
+        .planes = {{.components = 4, .component_mapping = {0, 1, 2, 3},
+            .texture = pl_tex_create(gpu, pl_tex_params(.w = W, .h = H,
+                .format = rgba, .renderable = true, .host_readable = true))}},
+    };
+    pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+    REQUIRE(rr && src.planes[0].texture && src.planes[1].texture && dst.planes[0].texture);
+    struct pl_cb1_dovi_reference data = {.bl_depth = 10, .denom = 23};
+    for (int i = 0; i < 3; i++) {
+        data.comp[i].num_pivots = 2;
+        data.comp[i].pivots[1] = 1023;
+        data.comp[i].order[0] = 1;
+        data.comp[i].poly[0][1] = 1 << 23;
+    }
+    const struct pl_render_params params = {
+        .cb1_dovi_reference = &data, .cb1_dovi_transport = true,
+        .disable_linear_scaling = true, .min_fbo_precision = 32,
+    };
+    for (int bits = 10; bits <= 12; bits += 2) {
+        data.output_depth = bits;
+        for (int contract = 1; contract <= 2; contract++) {
+            data.contract = contract;
+            float pixels[H][W][4];
+            REQUIRE(pl_render_image(rr, &src, &dst, &params));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+                .tex = dst.planes[0].texture, .ptr = pixels)));
+            for (int row = 0; row < H; row++) {
+                int cb = (row & 1) ? (bits == 12 ? half12 : half10)[row/2]
+                                   : input[row/2] << (bits - 10);
+                const int scale = 1 << bits;
+                if (!top_left)
+                    cb = bits == 12 ? left12[row][0] : left10[row];
+                int cr = (!top_left && bits == 12) ? left12[row][1] : scale - cb;
+                for (int x = 0; x < W; x++) {
+                    REQUIRE(lroundf(pixels[row][x][0] * (scale-1)) == scale/2);
+                    if (lroundf(pixels[row][x][1] * (scale-1)) != cb)
+                        fprintf(stderr, "%d-bit contract %d row %d expected %d got %.3f\n",
+                                bits, contract, row, cb, pixels[row][x][1] * (scale-1));
+                    REQUIRE(lroundf(pixels[row][x][1] * (scale-1)) == cb);
+                    REQUIRE(lroundf(pixels[row][x][2] * (scale-1)) == cr);
+                }
+            }
+        }
+    }
+    pl_renderer_destroy(&rr);
+    pl_tex_destroy(gpu, &src.planes[0].texture);
+    pl_tex_destroy(gpu, &src.planes[1].texture);
+    pl_tex_destroy(gpu, &dst.planes[0].texture);
+}
+
+static void pl_cb1_reference_clip_tests(pl_gpu gpu)
+{
+    enum { W = 15, H = 11 };
+    const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+        PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    if (!fmt)
+        return;
+
+    // An asymmetric scissor must leave the sample grid and the guard pixels intact.
+    float pixels[H][W], result[H][W];
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            pixels[y][x] = y * W + x + 1;
+    pl_tex src = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H, .format=fmt,
+        .sampleable=true, .initial_data=pixels));
+    pl_tex dst = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H, .format=fmt,
+        .renderable=true, .host_readable=true, .initial_data=(float[H][W]){0}));
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    REQUIRE(src && dst && dp);
+    const pl_rect2d clip = {3, 1, 12, 8};
+    pl_shader sh = pl_dispatch_begin(dp);
+    REQUIRE(pl_shader_sample_nearest(sh, pl_sample_src(.tex=src)));
+    REQUIRE(pl_dispatch_finish_clipped(dp, pl_dispatch_params(.shader=&sh, .target=dst), &clip));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex=dst, .ptr=result)));
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            bool inside = x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1;
+            REQUIRE(result[y][x] == (inside ? pixels[y][x] : 0));
+        }
+    }
+    pl_dispatch_destroy(&dp);
+    pl_tex_destroy(gpu, &dst);
+    pl_tex_destroy(gpu, &src);
+}
+
+static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
+{
+    if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430) ||
+        gpu->limits.max_ssbo_size < PL_CB1_DYNAMIC_BINS * sizeof(uint32_t))
+        return;
+
+    enum { W = 256, H = 256 };
+    const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+        PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE);
+    if (!fmt)
+        return;
+
+    float *pixels = calloc(W * H * 4, sizeof(float));
+    REQUIRE(pixels);
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    pl_tex out = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H,
+        .format=fmt, .renderable=true));
+    REQUIRE(dp && out);
+    const struct pl_color_space color = {
+        .primaries=PL_COLOR_PRIM_BT_2020, .transfer=PL_COLOR_TRC_LINEAR};
+    uint32_t reference[PL_CB1_DYNAMIC_BINS] = {0};
+    for (int axis = 0; axis < 4; axis++) {
+        for (int phase = 0; phase < 16; phase++) {
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    const int position = axis == 0 ? x : axis == 1 ? y :
+                        axis == 2 ? (x+y)&15 : (x-y)&15;
+                    float v = position == phase ? 20.0f : 0.5f;
+                    for (int ch = 0; ch < 3; ch++)
+                        pixels[4 * (y * W + x) + ch] = v;
+                    pixels[4 * (y * W + x) + 3] = 1.0f;
+                }
+            }
+            pl_tex src = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H,
+                .format=fmt, .sampleable=true, .initial_data=pixels));
+            const uint32_t zero[PL_CB1_DYNAMIC_BINS] = {0};
+            pl_buf buf = pl_buf_create(gpu, pl_buf_params(.size=sizeof(zero),
+                .storable=true, .host_readable=true, .initial_data=zero));
+            REQUIRE(src && buf);
+            pl_shader sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_sample_direct(sh, pl_sample_src(.tex=src)));
+            pl_shader_cb1_sample_dynamic_peak(sh, buf, &color, true, NULL);
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader=&sh, .target=out)));
+            uint32_t bins[PL_CB1_DYNAMIC_BINS];
+            REQUIRE(pl_buf_read(gpu, buf, 0, bins, sizeof(bins)));
+            unsigned count = 0, bright = 0;
+            for (int i = 0; i < PL_CB1_DYNAMIC_BINS; i++) {
+                count += bins[i];
+                if (i > 160) bright += bins[i];
+            }
+            REQUIRE(count == W * H / 256 && bright == (axis < 2 ? 1 : 16));
+            if (!phase)
+                memcpy(reference, bins, sizeof(bins));
+            else
+                REQUIRE_MEMEQ(bins, reference, sizeof(bins));
+            pl_buf_destroy(gpu, &buf);
+            pl_tex_destroy(gpu, &src);
+        }
+    }
+    pl_tex_destroy(gpu, &out);
+    pl_dispatch_destroy(&dp);
+    free(pixels);
+}
+
 static void pl_shader_tests(pl_gpu gpu)
 {
     if (gpu->glsl.version < 410)
@@ -602,6 +807,127 @@ static void pl_shader_tests(pl_gpu gpu)
 
         float epsilon = pl_color_transfer_is_hdr(trc) ? 1e-4 : 1e-6;
         TEST_FBO_PATTERN(epsilon, "transfer function: %s", pl_color_transfer_name(trc));
+    }
+
+    // CB1 retains headroom during intermediate PQ conversions. Verify
+    // both the opt-in decoder and the default clamp on the same dispatch.
+    for (int stable = 1; stable >= 0; stable--) {
+        pl_dispatch_mark_cb1_stable_pq(dp, stable);
+        sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .body = "color = vec4(1.1, 0.5, 0.0, 1.0);",
+            .input = PL_SHADER_SIG_NONE,
+            .output = PL_SHADER_SIG_COLOR,
+        }));
+        pl_shader_linearize(sh, &pl_color_space_hdr10);
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(
+            .shader = &sh,
+            .target = fbo,
+        )));
+        float pq[FBO_H][FBO_W][4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = fbo,
+            .ptr = pq,
+        )));
+        REQUIRE_FEQ(pq[0][0][0], (stable ? 26556.26f : 10000.0f) / PL_COLOR_SDR_WHITE, 0.0002f);
+        REQUIRE_FEQ(pq[0][0][1], 92.24571f / PL_COLOR_SDR_WHITE, 0.0001f);
+        REQUIRE_FEQ(pq[0][0][2], 0.0f, 1e-6f);
+    }
+
+    // A neutral scalar curve still bounds the IPT intensity. Crossing the
+    // display peak by one PQ code must not change bright saturated pixels
+    // abruptly, even when the authored analysis underestimates them.
+    {
+        pl_shader_obj state = NULL;
+        const float peak = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 1000);
+        struct pl_tone_map_params tone = {
+            .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_PQ,
+            .output_scaling = PL_HDR_PQ,
+            .output_max = peak,
+            .input_avg = 2081 / 4095.0f,
+            .lut_size = 4096,
+        };
+        struct pl_color_map_args args = {
+            .src = pl_color_space_hdr10,
+            .dst = pl_color_space_hdr10,
+            .state = &state,
+            .cb1_tone_map = &tone,
+            .cb1_cm4 = {.active = true, .has_scene_avg = true},
+        };
+        args.src.hdr.max_luma = 4000;
+        args.dst.hdr.max_luma = 1000;
+        float samples[3][4];
+        for (int step = 0; step < 3; step++) {
+            bool compress = step == 1;
+            tone.function = compress ? &pl_tone_map_st2094_10 : &pl_tone_map_clip;
+            tone.input_max = compress ? 3079 / 4095.0f : peak;
+            args.cb1_cm4.max_pq = compress ? 3079 : 3078;
+            sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                .body = "color = vec4(0.9, 0.9, 0.45, 1.0);",
+                .input = PL_SHADER_SIG_NONE,
+                .output = PL_SHADER_SIG_COLOR,
+            }));
+            pl_shader_color_map_cb1_expert(sh, NULL, &args, NULL, 0);
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+            float pixels[FBO_H][FBO_W][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pixels)));
+            memcpy(samples[step], pixels[0][0], sizeof(samples[step]));
+        }
+        for (int c = 0; c < 3; c++) {
+            REQUIRE(fabsf(samples[0][c] - samples[1][c]) < 0.002f);
+            REQUIRE_FEQ(samples[0][c], samples[2][c], 1e-6f);
+        }
+        pl_shader_obj_destroy(&state);
+    }
+
+    // A one-code step to either scene endpoint must keep the authored Mid trim.
+    {
+        pl_shader_obj state = NULL;
+        struct pl_tone_map_params tone = {
+            .function = &pl_tone_map_clip,
+            .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_PQ,
+            .output_scaling = PL_HDR_PQ,
+            .input_max = 3079 / 4095.0f,
+            .output_max = 3079 / 4095.0f,
+            .lut_size = 4096,
+        };
+        struct pl_color_map_args args = {
+            .src = pl_color_space_hdr10,
+            .dst = pl_color_space_hdr10,
+            .state = &state,
+            .cb1_tone_map = &tone,
+            .cb1_cm4 = {.active = true, .has_scene_avg = true, .max_pq = 3079},
+        };
+        for (int sign = -1; sign <= 1; sign += 2) {
+            for (int high = 0; high <= 1; high++) {
+                float samples[3];
+                for (int step = 0; step < (high ? 2 : 3); step++) {
+                    args.cb1_cm4.has_scene_avg = step != 2;
+                    tone.input_avg = (high ? 3078 + step : step == 0) / 4095.0f;
+                    sh = pl_dispatch_begin(dp);
+                    REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                        .body = "color = vec4(0.5, 0.5, 0.5, 1.0);",
+                        .input = PL_SHADER_SIG_NONE,
+                        .output = PL_SHADER_SIG_COLOR,
+                    }));
+                    pl_shader_color_map_cb1_expert_mid_contrast(sh, NULL, &args, NULL,
+                                                                0, sign * 0.0625f);
+                    REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+                    float pq[FBO_H][FBO_W][4];
+                    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pq)));
+                    samples[step] = pq[0][0][0];
+                }
+                REQUIRE_FEQ(samples[0], samples[1], 0.0002f);
+                REQUIRE(fabsf(samples[1] - 0.5f) > 0.0003f);
+                // Reuse the LUT state with the same zero but no scene measurement.
+                if (!high)
+                    REQUIRE(fabsf(samples[2] - samples[1]) > 0.0003f);
+            }
+        }
+        pl_shader_obj_destroy(&state);
     }
 
     // Test scRGB. Mostly to make sure we output correct scale and out-of-gamut values.
@@ -921,6 +1247,52 @@ static void pl_shader_tests(pl_gpu gpu)
         .shader = &sh,
         .target = fbo,
     }));
+
+    // Test the opt-in linear Dolby Vision decoder domain in generated GLSL.
+    {
+        struct pl_color_repr pq_repr = {
+            .sys = PL_COLOR_SYSTEM_DOLBYVISION,
+            .dovi = &dovi_meta,
+        };
+        sh = pl_dispatch_begin(dp);
+        pl_shader_sample_direct(sh, pl_sample_src( .tex = src ));
+        pl_shader_decode_color_ex(sh, pl_color_decode_args( .repr = &pq_repr ));
+        const struct pl_shader_res *pq = pl_shader_finalize(sh);
+        REQUIRE(pq && pq->glsl);
+        /* 7.420 emits the same PQ inverse EOTF in a reusable helper.
+         * Retain a structural check for its exponent and verify it isn't
+         * emitted for the opt-in scene-linear decode below. */
+        REQUIRE(strstr(pq->glsl, "pow(max(x, 0.0), vec3(float(0.1593017578125)))"));
+        REQUIRE(strstr(pq->glsl, "return pow(x, vec3(float(78.84375)))"));
+        pl_dispatch_abort(dp, &sh);
+
+        struct pl_color_repr linear_repr = {
+            .sys = PL_COLOR_SYSTEM_DOLBYVISION,
+            .dovi = &dovi_meta,
+        };
+        sh = pl_dispatch_begin(dp);
+        pl_shader_sample_direct(sh, pl_sample_src( .tex = src ));
+        pl_shader_decode_color_ex(sh, pl_color_decode_args(
+            .repr = &linear_repr,
+            .cb1_dovi_linear = true,
+        ));
+        const struct pl_shader_res *linear = pl_shader_finalize(sh);
+        REQUIRE(linear && linear->glsl);
+        REQUIRE(strstr(linear->glsl, "color.rgb = max(color.rgb, 0.0) * vec3("));
+        REQUIRE(strstr(linear->glsl, "49.261"));
+        REQUIRE(!strstr(linear->glsl, "pow(max(color.rgb, 0.0), vec3(0.15930"));
+        REQUIRE(!strstr(linear->glsl, "pow(max(x, 0.0), vec3(float(0.1593017578125)))"));
+        REQUIRE(strstr(linear->glsl, "78.84375"));
+        const float first_column[] = {3.06441879f, -0.65612108f, 0.01736321f};
+        bool has_lms_matrix = false;
+        for (int i = 0; i < linear->num_variables; i++) {
+            const struct pl_shader_var *var = &linear->variables[i];
+            has_lms_matrix |= var->var.dim_m == 3 && var->var.dim_v == 3 &&
+                              !memcmp(var->data, first_column, sizeof(first_column));
+        }
+        REQUIRE(has_lms_matrix);
+        pl_dispatch_abort(dp, &sh);
+    }
 
     // Test dolbyvision
     struct pl_color_repr repr = {
@@ -2007,6 +2379,96 @@ error:
     pl_tex_destroy(gpu, &fbo_tex);
 }
 
+static void pl_render_rgb_headroom_tests(pl_gpu gpu)
+{
+    printf("pl_render_rgb_headroom_tests:\n");
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
+        PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    if (!fmt || fmt->component_depth[0] != 16)
+        return;
+
+    static const int codes[] = {0, 15, 16, 17, 128, 234, 235, 236, 240, 250, 254};
+    enum { n = PL_ARRAY_SIZE(codes) };
+    uint16_t pixels[n][4], out[2*n][4], reference[2*n][4];
+    pl_tex src = pl_tex_create(gpu, pl_tex_params(
+        .w = n, .h = 1, .format = fmt, .sampleable = true, .host_writable = true,
+    ));
+    pl_tex dst = pl_tex_create(gpu, pl_tex_params(
+        .w = 2*n, .h = 1, .format = fmt, .renderable = true, .host_readable = true,
+    ));
+    pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+    REQUIRE(src && dst && rr);
+    struct pl_frame image = {
+        .num_planes = 1,
+        .planes = {{.texture = src, .components = 3, .component_mapping = {0, 1, 2}}},
+        .repr = {.sys = PL_COLOR_SYSTEM_BT_709, .levels = PL_COLOR_LEVELS_LIMITED},
+        .color = pl_color_space_bt709,
+    };
+    struct pl_frame target = {
+        .num_planes = 1,
+        .planes = {{.texture = dst, .components = 3, .component_mapping = {0, 1, 2}}},
+        .repr = {.sys = PL_COLOR_SYSTEM_RGB, .levels = PL_COLOR_LEVELS_LIMITED},
+        .color = pl_color_space_bt709,
+    };
+    struct pl_render_params params = pl_render_fast_params;
+    params.upscaler = &pl_filter_nearest;
+    params.dither_params = NULL;
+
+    for (int depth = 8; depth <= 10; depth += 2) {
+        image.repr.bits = target.repr.bits = (struct pl_bit_encoding) {
+            .sample_depth = 16, .color_depth = depth, .bit_shift = 16 - depth,
+        };
+        for (int i = 0; i < n; i++) {
+            pixels[i][0] = codes[i] << 8;
+            pixels[i][1] = pixels[i][2] = 128 << 8;
+            pixels[i][3] = 0xFFFF;
+        }
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(.tex = src, .ptr = pixels)));
+
+        // The default path still clamps to nominal video levels.
+        REQUIRE(pl_render_image(rr, &image, &target, &params));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = out)));
+        for (int c = 0; c < 3; c++) {
+            REQUIRE_CMP(out[0][c], ==, 16 << 8, "d");
+            REQUIRE_CMP(out[2*n-1][c], ==, 235 << 8, "d");
+        }
+
+        REQUIRE(pl_render_image_rgb_headroom(rr, &image, &target, &params));
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = out)));
+        // The YCbCr/RGB round trip may differ by one code from rounding.
+        for (int i = 0; i < 2*n; i++)
+            for (int c = 0; c < 3; c++)
+                REQUIRE_CMP(abs((int) out[i][c] - (codes[i / 2] << 8)),
+                            <=, 1 << (16 - depth), "d");
+
+        // Explicit headroom is a presentation choice restricted to SDR RGB.
+        // Full-range RGB, limited YCbCr and HDR retain their existing policy.
+        const struct pl_frame controls[] = {
+            { .repr = pl_color_repr_rgb, .color = pl_color_space_bt709 },
+            { .repr = {.sys = PL_COLOR_SYSTEM_BT_709, .levels = PL_COLOR_LEVELS_LIMITED},
+              .color = pl_color_space_bt709 },
+            { .repr = {.sys = PL_COLOR_SYSTEM_RGB, .levels = PL_COLOR_LEVELS_LIMITED},
+              .color = pl_color_space_hdr10 },
+        };
+        for (int i = 0; i < PL_ARRAY_SIZE(controls); i++) {
+            struct pl_frame control = target;
+            control.repr = controls[i].repr;
+            control.repr.bits = target.repr.bits;
+            control.color = controls[i].color;
+            REQUIRE(pl_render_image(rr, &image, &control, &params));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = reference)));
+            REQUIRE(pl_render_image_rgb_headroom(rr, &image, &control, &params));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = out)));
+            REQUIRE(!memcmp(reference, out, sizeof(out)));
+        }
+    }
+
+    pl_renderer_destroy(&rr);
+    pl_tex_destroy(gpu, &src);
+    pl_tex_destroy(gpu, &dst);
+}
+
 // The deband grain is relative to the reference white of the image. An SDR
 // signal peaks at its white, whatever luminance that is tagged with, so the
 // grain must not depend on it. An HDR signal gets the grain scaled down by its
@@ -2777,6 +3239,34 @@ static void pl_dovi_tests(pl_gpu gpu)
     pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
     REQUIRE(dp);
 
+    // The fast univariate path must use the same bounds as the general path.
+    struct pl_dovi_metadata mmr = {0};
+    mmr.comp[0].num_pivots = 2;
+    mmr.comp[0].pivots[0] = 0.25f;
+    mmr.comp[0].pivots[1] = 0.75f;
+    mmr.comp[0].method[0] = 1;
+    mmr.comp[0].mmr_order[0] = 1;
+    mmr.comp[0].mmr_constant[0] = 0.875f;
+    pl_tex pixel = pl_tex_create(gpu, pl_tex_params(
+        .format = fbo_fmt, .w = 1, .h = 1, .renderable = true, .host_readable = true,
+    ));
+    REQUIRE(pixel);
+    for (int mode = 0; mode < 2; mode++) {
+        mmr.cb1_normalized = mode;
+        pl_shader sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .input = PL_SHADER_SIG_NONE,
+            .output = PL_SHADER_SIG_COLOR,
+            .body = "color = vec4(0.5);",
+        }));
+        pl_shader_dovi_reshape(sh, &mmr);
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = pixel)));
+        float value[4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = pixel, .ptr = value)));
+        REQUIRE_FEQ(value[0], mode ? 0.75f : 0.875f, 1e-6f);
+    }
+    pl_tex_destroy(gpu, &pixel);
+
     static const struct {
         int depth, tex_bits, shift;
         enum pl_color_levels levels;
@@ -3152,6 +3642,10 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_texture_tests(gpu);
     pl_planar_tests(gpu);
     pl_shader_tests(gpu);
+    pl_cb1_chroma_tests(gpu, true);
+    pl_cb1_chroma_tests(gpu, false);
+    pl_cb1_reference_clip_tests(gpu);
+    pl_cb1_dynamic_sampling_tests(gpu);
 #ifdef PL_HAVE_DOVI
     pl_dovi_tests(gpu);
 #endif
@@ -3160,6 +3654,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_render_tests(gpu);
     pl_render_offset_tests(gpu);
     pl_render_bits_tests(gpu);
+    pl_render_rgb_headroom_tests(gpu);
     pl_render_deband_tests(gpu);
     pl_ycbcr_tests(gpu);
 

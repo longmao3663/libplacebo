@@ -15,6 +15,7 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include "common.h"
 #include "log.h"
 #include "shaders.h"
@@ -30,6 +31,8 @@
 enum {
     TMP_PRELUDE,   // GLSL version, global definitions, etc.
     TMP_VARS,      // variables, also declared by the vertex shader
+    TMP_CUSTOM_PRELUDE, // custom extension directives, before declarations
+    TMP_PRELUDE_TAIL, // precision and declarations, after the extensions
     TMP_MAIN,      // main GLSL shader body
     TMP_VERT_HEAD, // vertex shader inputs/outputs
     TMP_VERT_BODY, // vertex shader body
@@ -43,6 +46,7 @@ struct pl_dispatch_t {
     uint8_t current_ident;
     uint8_t current_index;
     bool dynamic_constants;
+    bool cb1_stable_pq;
     int max_passes;
 
     void (*info_callback)(void *, const struct pl_dispatch_info *);
@@ -154,6 +158,7 @@ pl_shader pl_dispatch_begin_ex(pl_dispatch dp, bool unique)
         .gpu = dp->gpu,
         .index = dp->current_index,
         .dynamic_constants = dp->dynamic_constants,
+        .cb1_stable_pq = dp->cb1_stable_pq,
     };
 
     pl_shader sh = NULL;
@@ -171,6 +176,11 @@ pl_shader pl_dispatch_begin_ex(pl_dispatch dp, bool unique)
 void pl_dispatch_mark_dynamic(pl_dispatch dp, bool dynamic)
 {
     dp->dynamic_constants = dynamic;
+}
+
+void pl_dispatch_mark_cb1_stable_pq(pl_dispatch dp, bool enabled)
+{
+    dp->cb1_stable_pq = enabled;
 }
 
 void pl_dispatch_callback(pl_dispatch dp, void *priv,
@@ -307,26 +317,21 @@ static void generate_shaders(pl_dispatch dp,
     void *tmp = params->tmp;
     struct pass *pass = params->pass;
     struct pl_pass_params *pass_params = params->pass_params;
+    // Custom shader preludes can contain #extension directives. GLSL ES
+    // requires these before precision, uniform and interface declarations.
+    // Detach them before finalization concatenates the function body.
+    pl_str_builder custom_pre = dp->tmp[TMP_CUSTOM_PRELUDE];
+    pl_str_builder_concat(custom_pre, sh->buffers[SH_BUF_PRELUDE]);
+    pl_str_builder_reset(sh->buffers[SH_BUF_PRELUDE]);
     pl_str_builder shader_body = sh_finalize_internal(sh);
 
     pl_str_builder pre = dp->tmp[TMP_PRELUDE];
     pl_str_builder vars = dp->tmp[TMP_VARS];
     ADD(pre, "#version %d%s\n", gpu->glsl.version,
         (gpu->glsl.gles && gpu->glsl.version > 100) ? " es" : "");
-    if (pass_params->type == PL_PASS_COMPUTE)
+    const bool gles_compute = gpu->glsl.gles && gpu->glsl.compute;
+    if (pass_params->type == PL_PASS_COMPUTE && !gles_compute)
         ADD(pre, "#extension GL_ARB_compute_shader : enable\n");
-
-    // Enable this unconditionally if the GPU supports it, since we have no way
-    // of knowing whether subgroups are being used or not
-    if (gpu->glsl.subgroup_size) {
-        ADD(pre, "#extension GL_KHR_shader_subgroup_basic : enable \n"
-                 "#extension GL_KHR_shader_subgroup_vote : enable \n"
-                 "#extension GL_KHR_shader_subgroup_arithmetic : enable \n"
-                 "#extension GL_KHR_shader_subgroup_ballot : enable \n"
-                 "#extension GL_KHR_shader_subgroup_shuffle : enable \n"
-                 "#extension GL_KHR_shader_subgroup_clustered : enable \n"
-                 "#extension GL_KHR_shader_subgroup_quad : enable \n");
-    }
 
     // Enable all extensions needed for different types of input
     bool has_ssbo = false, has_ubo = false, has_img = false, has_texel = false,
@@ -368,9 +373,9 @@ static void generate_shaders(pl_dispatch dp,
 
     if (has_img && !gpu->glsl.gles)
         ADD(pre, "#extension GL_ARB_shader_image_load_store : enable\n");
-    if (has_ubo)
+    if (has_ubo && !gles_compute)
         ADD(pre, "#extension GL_ARB_uniform_buffer_object : enable\n");
-    if (has_ssbo)
+    if (has_ssbo && !gles_compute)
         ADD(pre, "#extension GL_ARB_shader_storage_buffer_object : enable\n");
     if (has_texel)
         ADD(pre, "#extension GL_ARB_texture_buffer_object : enable\n");
@@ -386,17 +391,21 @@ static void generate_shaders(pl_dispatch dp,
     if (has_gather && !gpu->glsl.gles)
         ADD(pre, "#extension GL_ARB_texture_gather : enable\n");
 
-    // The shader prelude may hold #extension directives, which have to come
-    // before any declaration
-    ADD_CAT(pre, sh->buffers[SH_BUF_PRELUDE]);
+    pl_str_builder head = pre;
+    pre = dp->tmp[TMP_PRELUDE_TAIL];
 
     if (gpu->glsl.gles) {
-        // Use 32-bit precision for floats if possible
-        ADD(pre, "#ifdef GL_FRAGMENT_PRECISION_HIGH \n"
-                 "precision highp float;            \n"
-                 "#else                             \n"
-                 "precision mediump float;          \n"
-                 "#endif                            \n");
+        // GLES compute requires highp floats; do not depend on a fragment-stage macro.
+        if (gles_compute) {
+            ADD(pre, "precision highp float; \n");
+        } else {
+            // Use 32-bit precision for floats if possible
+            ADD(pre, "#ifdef GL_FRAGMENT_PRECISION_HIGH \n"
+                     "precision highp float;            \n"
+                     "#else                             \n"
+                     "precision mediump float;          \n"
+                     "#endif                            \n");
+        }
 
         // GLSL ES returns texture lookups at the precision of the sampler
         ADD(pre, "precision highp sampler2D; \n");
@@ -521,7 +530,7 @@ static void generate_shaders(pl_dispatch dp,
             const char *format = tex->params.format->glsl_format;
             char prefix = sampler_prefixes[tex->params.format->type];
             int dims = pl_tex_params_dimension(tex->params);
-            if (gpu->glsl.vulkan) {
+            if (gpu->glsl.vulkan || gles_compute) {
                 if (format) {
                     ADD(pre, "layout(binding=%d, %s) ", desc->binding, format);
                 } else {
@@ -536,6 +545,10 @@ static void generate_shaders(pl_dispatch dp,
                 ADD(pre, " coherent");
             if (sd->memory & PL_MEMORY_VOLATILE)
                 ADD(pre, " volatile");
+            if (gles_compute)
+                ADD(pre, " restrict uniform highp %c%s "$";\n",
+                prefix, types[dims], sh_ident_unpack(desc->name));
+            else
             ADD(pre, " restrict uniform %c%s "$";\n",
                 prefix, types[dims], sh_ident_unpack(desc->name));
             break;
@@ -617,6 +630,19 @@ static void generate_shaders(pl_dispatch dp,
     }
 
     pl_str_builder glsl = dp->tmp[TMP_MAIN];
+    ADD_CAT(glsl, head);
+    // Enable this unconditionally if the GPU supports it, since we have no way
+    // of knowing whether subgroups are being used or not
+    if (gpu->glsl.subgroup_size) {
+        ADD(glsl, "#extension GL_KHR_shader_subgroup_basic : enable \n"
+                  "#extension GL_KHR_shader_subgroup_vote : enable \n"
+                  "#extension GL_KHR_shader_subgroup_arithmetic : enable \n"
+                  "#extension GL_KHR_shader_subgroup_ballot : enable \n"
+                  "#extension GL_KHR_shader_subgroup_shuffle : enable \n"
+                  "#extension GL_KHR_shader_subgroup_clustered : enable \n"
+                  "#extension GL_KHR_shader_subgroup_quad : enable \n");
+    }
+    ADD_CAT(glsl, custom_pre);
     ADD_CAT(glsl, pre);
     ADD_CAT(glsl, vars);
 
@@ -1224,6 +1250,12 @@ static void run_pass(pl_dispatch dp, pl_shader sh, struct pass *pass)
 
 bool pl_dispatch_finish(pl_dispatch dp, const struct pl_dispatch_params *params)
 {
+    return pl_dispatch_finish_clipped(dp, params, NULL);
+}
+
+bool pl_dispatch_finish_clipped(pl_dispatch dp, const struct pl_dispatch_params *params,
+                                const pl_rect2d *clip)
+{
     pl_shader sh = *params->shader;
     bool ret = false;
     pl_mutex_lock(&dp->lock);
@@ -1326,6 +1358,12 @@ bool pl_dispatch_finish(pl_dispatch dp, const struct pl_dispatch_params *params)
     rc_norm.y0 = PL_MAX(rc_norm.y0, 0);
     rc_norm.x1 = PL_MIN(rc_norm.x1, tpars->w);
     rc_norm.y1 = PL_MIN(rc_norm.y1, tpars->h);
+    if (clip && !pl_shader_is_compute(sh)) {
+        rc_norm.x0 = PL_MAX(rc_norm.x0, clip->x0);
+        rc_norm.y0 = PL_MAX(rc_norm.y0, clip->y0);
+        rc_norm.x1 = PL_MIN(rc_norm.x1, clip->x1);
+        rc_norm.y1 = PL_MIN(rc_norm.y1, clip->y1);
+    }
     bool load = params->blend_params || !pl_rect2d_eq(rc_norm, full);
 
     struct pass *pass = finalize_pass(dp, sh, params->target, vert_idx,
@@ -1350,14 +1388,43 @@ bool pl_dispatch_finish(pl_dispatch dp, const struct pl_dispatch_params *params)
     if (rparams->vertex_data) {
         uintptr_t vert_base = (uintptr_t) rparams->vertex_data;
         size_t stride = rparams->pass->params.vertex_stride;
+        bool triangle = true;
+        for (int i = 0; i < sh->vas.num; i++) {
+            const struct pl_shader_va *sva = &sh->vas.elem[i];
+            const pl_fmt fmt = sva->attr.fmt;
+            triangle &= fmt->type == PL_FMT_FLOAT &&
+                        fmt->texel_size == 4 * fmt->num_components;
+            if (!triangle)
+                break;
+            const float *a = sva->data[0], *b = sva->data[1];
+            const float *c = sva->data[2], *d = sva->data[3];
+            for (int n = 0; n < fmt->num_components; n++) {
+                // Only affine attributes may be extended to one triangle.
+                // Preserve the original quad for arbitrary corner data.
+                triangle &= fmt->component_depth[n] == 32 &&
+                            isfinite(a[n]) && isfinite(b[n]) &&
+                            isfinite(c[n]) && isfinite(d[n]) &&
+                            d[n] == b[n] + c[n] - a[n];
+            }
+        }
+        rparams->vertex_count = triangle ? 3 : 4;
         for (int i = 0; i < sh->vas.num; i++) {
             const struct pl_shader_va *sva = &sh->vas.elem[i];
             struct pl_vertex_attrib *va = &rparams->pass->params.vertex_attribs[i];
 
             size_t size = sva->attr.fmt->texel_size;
             uintptr_t va_base = vert_base + va->offset; // use placed offset
-            for (int n = 0; n < 4; n++)
-                memcpy((void *) (va_base + n * stride), sva->data[n], size);
+            for (int n = 0; n < rparams->vertex_count; n++) {
+                void *dest = (void *) (va_base + n * stride);
+                memcpy(dest, sva->data[n], size);
+                if (triangle && n) {
+                    float *out = dest;
+                    const float *origin = sva->data[0];
+                    const float *edge = sva->data[n];
+                    for (int c = 0; c < sva->attr.fmt->num_components; c++)
+                        out[c] = 2.0f * edge[c] - origin[c];
+                }
+            }
         }
     }
 

@@ -103,7 +103,8 @@ static inline size_t get_page_size(void)
         *(field) = tmp;                     \
     } while (0)
 
-pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_params *params)
+pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_params *params,
+                        bool enable_gles_compute)
 {
     struct pl_gpu_t *gpu = pl_zalloc_obj(NULL, gpu, struct pl_gl);
     gpu->log = log;
@@ -158,7 +159,13 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
                 params->max_glsl_version, glsl->version);
     }
 
-    if (gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 0) && glsl->version >= 420) {
+    const bool gles_compute = enable_gles_compute && p->gles_ver >= 31 &&
+                              glsl->version >= 310 && gl->DispatchCompute &&
+                              gl->BindImageTexture && gl->MemoryBarrier &&
+                              gl->TexStorage2D && gl->GetIntegeri_v;
+    if ((gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 0) && glsl->version >= 420) ||
+        gles_compute)
+    {
         glsl->compute = !params->no_compute;
         get(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &glsl->max_shmem_size);
         get(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &glsl->max_group_threads);
@@ -179,8 +186,11 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
                                    GL_SUBGROUP_FEATURE_VOTE_BIT_KHR |
                                    GL_SUBGROUP_FEATURE_ARITHMETIC_BIT_KHR |
                                    GL_SUBGROUP_FEATURE_BALLOT_BIT_KHR |
-                                   GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR;
-        if ((stages & req_stages) == req_stages &&
+                                   GL_SUBGROUP_FEATURE_SHUFFLE_BIT_KHR |
+                                   GL_SUBGROUP_FEATURE_CLUSTERED_BIT_KHR |
+                                   GL_SUBGROUP_FEATURE_QUAD_BIT_KHR;
+        if (size >= 4 && size <= 128 && !(size & (size - 1)) &&
+            (stages & req_stages) == req_stages &&
             (features & req_features) == req_features)
         {
             glsl->subgroup_size = size;
@@ -204,17 +214,31 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
     limits->thread_safe = params->make_current;
     limits->callbacks = gl_test_ext(gpu, "GL_ARB_sync", 32, 30);
     limits->align_vertex_stride = 1;
-    if (gl_test_ext(gpu, "GL_ARB_pixel_buffer_object", 31, 0)) {
+    if (gl_test_ext(gpu, "GL_ARB_buffer_storage", 44, 0)) {
+        p->buffer_storage = gl->BufferStorage;
+    } else if (gl_test_ext(gpu, "GL_EXT_buffer_storage", 0, 0)) {
+        const struct gl_ctx *ctx = PL_PRIV(p->gl);
+        const struct pl_opengl_params *resolver = &ctx->params;
+        if (resolver->get_proc_addr_ex) {
+            p->buffer_storage = (PFNGLBUFFERSTORAGEPROC)
+                resolver->get_proc_addr_ex(resolver->proc_ctx, "glBufferStorageEXT");
+        } else if (resolver->get_proc_addr) {
+            p->buffer_storage = (PFNGLBUFFERSTORAGEPROC)
+                resolver->get_proc_addr("glBufferStorageEXT");
+        }
+    }
+
+    if (gl_test_ext(gpu, "GL_ARB_pixel_buffer_object", 31, 30)) {
         limits->max_buf_size = SIZE_MAX; // no restriction imposed by GL
-        if (gl_test_ext(gpu, "GL_ARB_uniform_buffer_object", 31, 0))
+        if (gl_test_ext(gpu, "GL_ARB_uniform_buffer_object", 31, 30))
             get(GL_MAX_UNIFORM_BLOCK_SIZE, &limits->max_ubo_size);
-        if (gl_test_ext(gpu, "GL_ARB_shader_storage_buffer_object", 43, 0) &&
+        if (gl_test_ext(gpu, "GL_ARB_shader_storage_buffer_object", 43, 31) &&
             gpu->glsl.version >= 140)
         {
             get(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &limits->max_ssbo_size);
         }
         limits->max_vbo_size = limits->max_buf_size; // No additional restrictions
-        if (gl_test_ext(gpu, "GL_ARB_buffer_storage", 44, 0)) {
+        if (p->buffer_storage) {
             limits->max_mapped_size = limits->max_buf_size;
             limits->max_mapped_vram = limits->max_buf_size;
             limits->host_cached = strcmp(vendor, "AMD") == 0 ||
@@ -396,7 +420,7 @@ pl_buf gl_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
     gl->GenBuffers(1, &buf_gl->buffer);
     gl->BindBuffer(target, buf_gl->buffer);
 
-    if (gl_test_ext(gpu, "GL_ARB_buffer_storage", 44, 0) && !import) {
+    if (p->buffer_storage && !import) {
 
         GLbitfield mapflags = 0, storflags = 0;
         if (params->host_writable)
@@ -405,10 +429,12 @@ pl_buf gl_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
             mapflags |= GL_MAP_READ_BIT | GL_MAP_WRITE_BIT |
                         GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
         }
+        if (p->gles_ver && params->host_readable)
+            storflags |= GL_MAP_READ_BIT;
         if (params->memory_type == PL_BUF_MEM_HOST)
             storflags |= GL_CLIENT_STORAGE_BIT; // hopefully this works
 
-        gl->BufferStorage(target, total_size, data, storflags | mapflags);
+        p->buffer_storage(target, total_size, data, storflags | mapflags);
 
         if (params->host_mapped) {
             buf_gl->mapped = true;
@@ -514,17 +540,36 @@ void gl_buf_write(pl_gpu gpu, pl_buf buf, size_t offset,
 bool gl_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
                  void *dest, size_t size)
 {
+    if (!size)
+        return true;
+
     const gl_funcs *gl = gl_funcs_get(gpu);
     if (!MAKE_CURRENT())
         return false;
 
     struct pl_buf_gl *buf_gl = PL_PRIV(buf);
+    struct pl_gl *p = PL_PRIV(gpu);
+    bool ok = true;
     gl->BindBuffer(GL_ARRAY_BUFFER, buf_gl->buffer);
-    gl->GetBufferSubData(GL_ARRAY_BUFFER, buf_gl->offset + offset, size, dest);
+    if (!p->gles_ver) {
+        gl->GetBufferSubData(GL_ARRAY_BUFFER, buf_gl->offset + offset, size, dest);
+    } else if (buf->data) {
+        // An existing persistent mapping cannot be mapped again.
+        gl->Finish();
+        memcpy(dest, (const char *) buf->data + offset, size);
+    } else {
+        const void *mapped = gl->MapBufferRange(GL_ARRAY_BUFFER, buf_gl->offset + offset,
+                                               size, GL_MAP_READ_BIT);
+        ok = mapped != NULL;
+        if (ok) {
+            memcpy(dest, mapped, size);
+            ok = gl->UnmapBuffer(GL_ARRAY_BUFFER);
+        }
+    }
     gl->BindBuffer(GL_ARRAY_BUFFER, 0);
-    bool ok = gl_check_err(gpu, "gl_buf_read");
+    bool no_error = gl_check_err(gpu, "gl_buf_read");
     RELEASE_CURRENT();
-    return ok;
+    return ok && no_error;
 }
 
 void gl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,

@@ -168,6 +168,14 @@ struct pl_tone_map_params {
 
     // --- Deprecated fields
     PL_DEPRECATED_IN(v6.311) float param; // see `constants`
+
+    // ST 2094: distinguishes a measured zero from the legacy unknown value.
+    // Positive input_avg values remain valid without this flag.
+    bool input_avg_present;
+
+    // CB1 player-led ST 2094-10 only. Signed L3 word relative to 2048.
+    // input_avg then describes the untrimmed knee. Zero preserves the base curve.
+    int16_t cb1_l3_mid;
 };
 
 #define pl_tone_map_params(...) (&(struct pl_tone_map_params) { __VA_ARGS__ });

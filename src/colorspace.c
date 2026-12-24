@@ -219,7 +219,12 @@ float pl_color_repr_normalize(struct pl_color_repr *repr)
 
     // The result is a signal of the sample depth when limited range, and of
     // the color depth when full range
-    if (bits->sample_depth || bits->color_depth)
+    bool preserve_sample_depth = false;
+#ifdef PL_HAVE_DOVI
+    preserve_sample_depth = repr->sys == PL_COLOR_SYSTEM_DOLBYVISION &&
+                            repr->dovi && repr->dovi->cb1_normalized;
+#endif
+    if (!preserve_sample_depth && (bits->sample_depth || bits->color_depth))
         bits->sample_depth = limited ? tex_bits : col_bits;
     bits->color_depth = bits->sample_depth;
     return scale;
@@ -259,7 +264,7 @@ void pl_color_repr_limits(const struct pl_color_repr *repr,
         const int shift = col_bits + bits->bit_shift - 8;
         ymin = cmin = 16 << shift;
         ymax = 235 << shift;
-        cmax = 240 << shift;
+        cmax = repr->sys == PL_COLOR_SYSTEM_RGB ? ymax : 240 << shift;
     } else {
         ymin = cmin = 0;
         ymax = cmax = max_value;
@@ -1815,6 +1820,13 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
 pl_transform3x3 pl_color_repr_decode_ex(struct pl_color_repr *repr,
                                         const struct pl_color_repr_decode_params *dparams)
 {
+    return pl_color_repr_decode_origin(repr, dparams, NULL);
+}
+
+pl_transform3x3 pl_color_repr_decode_origin(struct pl_color_repr *repr,
+                                           const struct pl_color_repr_decode_params *dparams,
+                                           float origin[3])
+{
     static const struct pl_color_repr_decode_params dparams_def = {0};
     dparams = PL_DEF(dparams, &dparams_def);
     const struct pl_color_adjustment *params =
@@ -1964,7 +1976,8 @@ pl_transform3x3 pl_color_repr_decode_ex(struct pl_color_repr *repr,
         // signalled color offsets are in units of the composed signal
         for (int i = 0; i < 3; i++) {
             mul[i] = 1.0;
-            black[i] = repr->dovi->nonlinear_offset[i];
+            black[i] = repr->dovi->nonlinear_offset[i] *
+                       (repr->dovi->cb1_normalized ? scale : 1.0f);
         }
     } else
 #endif
@@ -1991,7 +2004,12 @@ pl_transform3x3 pl_color_repr_decode_ex(struct pl_color_repr *repr,
 
     // Finally, multiply in the scaling factor required to get the color up to
     // the correct representation.
-    pl_matrix3x3_scale(&out.mat, pl_color_repr_normalize(repr));
+    const float norm = pl_color_repr_normalize(repr);
+    pl_matrix3x3_scale(&out.mat, norm);
+    if (origin) {
+        for (int i = 0; i < 3; i++)
+            origin[i] = black[i] / norm;
+    }
 
     // Update the metadata to reflect the change.
     repr->sys    = PL_COLOR_SYSTEM_RGB;

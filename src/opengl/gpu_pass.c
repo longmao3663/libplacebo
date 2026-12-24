@@ -290,8 +290,11 @@ pl_pass gl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
     for (int i = 0; i < params->num_descriptors; i++) {
         const struct pl_desc *desc = &params->descriptors[i];
         switch (desc->type) {
-        case PL_DESC_SAMPLED_TEX:
-        case PL_DESC_STORAGE_IMG: {
+        case PL_DESC_STORAGE_IMG:
+            if (gpu->glsl.gles && gpu->glsl.compute)
+                break; // Explicit layout binding in GLSL ES.
+            // fall through
+        case PL_DESC_SAMPLED_TEX: {
             // For compatibility with older OpenGL, we need to explicitly
             // update the texture/image unit bindings after creating the shader
             // program, since specifying it directly requires GLSL 4.20+
@@ -305,6 +308,8 @@ pl_pass gl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
             break;
         }
         case PL_DESC_BUF_STORAGE: {
+            if (p->gles_ver)
+                break; // GLSL ES specifies the binding in the shader.
             GLuint idx = gl->GetProgramResourceIndex(pass_gl->program,
                                                      GL_SHADER_STORAGE_BLOCK,
                                                      desc->name);
@@ -527,8 +532,15 @@ static void unbind_desc(pl_gpu gpu, pl_pass pass, int index,
         pl_buf buf = db->object;
         struct pl_buf_gl *buf_gl = PL_PRIV(buf);
         gl->BindBufferBase(GL_SHADER_STORAGE_BUFFER, desc->binding, 0);
-        if (desc->access != PL_DESC_ACCESS_READONLY)
+        if (desc->access != PL_DESC_ACCESS_READONLY) {
             gl->MemoryBarrier(buf_gl->barrier);
+            // pl_buf_poll must cover shader writes before a persistent host read.
+            if (buf->params.host_mapped) {
+                if (buf_gl->fence)
+                    gl->DeleteSync(buf_gl->fence);
+                buf_gl->fence = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            }
+        }
         return;
     }
     case PL_DESC_BUF_TEXEL_UNIFORM:

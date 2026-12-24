@@ -6,8 +6,44 @@
 
 //#define PRINT_LUTS
 
+static void test_l3_mid(void)
+{
+    struct pl_tone_map_params p = {
+        .function = &pl_tone_map_st2094_10,
+        .constants = { PL_TONE_MAP_CONSTANTS },
+        .input_scaling = PL_HDR_PQ, .output_scaling = PL_HDR_PQ,
+        .input_avg = 2290 / 4095.0f, .input_avg_present = true,
+        .input_max = 3849 / 4095.0f, .lut_size = 1024,
+    };
+    const float probe = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 100);
+    const int targets[] = {600, 1000, 2600, 4000};
+    for (int i = 0; i < PL_ARRAY_SIZE(targets); i++) {
+        p.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, targets[i]);
+        p.input_min = p.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, i % 2 ? 0.005f : 0);
+        p.cb1_l3_mid = 0;
+        const struct pl_tone_map_params neutral = p;
+        float prev = 1;
+        for (int offset = -2048; offset < 2048; offset++) {
+            p.cb1_l3_mid = offset;
+            REQUIRE(pl_tone_map_params_equal(&p, &neutral) == !offset);
+            const float light = pl_tone_map_sample(probe, &p);
+            REQUIRE(light < prev);
+            prev = light;
+            if (offset % 512 && offset != 2047)
+                continue;
+            float lut[1024];
+            pl_tone_map_generate(lut, &p);
+            REQUIRE_FEQ(lut[0], p.output_min, 1e-5);
+            REQUIRE_FEQ(lut[1023], p.output_max, 1e-5);
+            for (int j = 1; j < PL_ARRAY_SIZE(lut); j++)
+                REQUIRE(isfinite(lut[j]) && lut[j] >= lut[j - 1]);
+        }
+    }
+}
+
 int main()
 {
+    test_l3_mid();
     pl_log log = pl_test_logger();
 
     // PQ unit tests
@@ -29,6 +65,30 @@ int main()
         .output_scaling = PL_HDR_PQ,
         .lut_size       = PL_ARRAY_SIZE(lut),
     };
+
+    struct pl_tone_map_params known = params;
+    known.function = &pl_tone_map_st2094_10;
+    known.input_max = 3500 / 4095.0f;
+    known.output_max = 3079 / 4095.0f;
+    for (int i = 0; i < 2; i++) {
+        known.input_min = known.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, i * 0.05f);
+        struct pl_tone_map_params missing = known;
+        known.input_avg_present = true;
+        REQUIRE(!pl_tone_map_params_equal(&known, &missing));
+        float near_black[PL_ARRAY_SIZE(lut)], unknown[PL_ARRAY_SIZE(lut)];
+        pl_tone_map_generate(lut, &known);
+        struct pl_tone_map_params next = known;
+        next.input_avg = 1 / 4095.0f;
+        pl_tone_map_generate(near_black, &next);
+        pl_tone_map_generate(unknown, &missing);
+        bool different = false;
+        for (int j = 0; j < PL_ARRAY_SIZE(lut); j++) {
+            REQUIRE_FEQ(lut[j], near_black[j], 1e-7);
+            different |= lut[j] != unknown[j];
+        }
+        REQUIRE(different);
+        known.input_avg_present = false;
+    }
 
     // Test regular tone-mapping
     params.input_min = pl_hdr_rescale(PL_HDR_NITS, params.input_scaling, 0.005);

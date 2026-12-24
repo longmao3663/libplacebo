@@ -18,6 +18,11 @@
 #pragma once
 
 #include "common.h"
+#include <libplacebo/dispatch.h>
+
+// Limit writes without changing viewport coordinates or sample phase.
+bool pl_dispatch_finish_clipped(pl_dispatch dp, const struct pl_dispatch_params *params,
+                                const pl_rect2d *clip);
 
 // Returns the internal GPU instance.
 pl_gpu pl_dispatch_gpu(pl_dispatch dp);

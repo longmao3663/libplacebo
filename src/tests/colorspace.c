@@ -43,6 +43,47 @@ static void ycgco_r_to_rgb(float y, float cg, float co, float *r, float *g,
 
 int main()
 {
+#ifdef PL_HAVE_DOVI
+    struct pl_dovi_metadata cb1 = {.cb1_normalized = true};
+    for (int c = 0; c < 3; c++) {
+        cb1.nonlinear.m[c][c] = cb1.linear.m[c][c] = 1.0f;
+        cb1.nonlinear_offset[c] = 0.5f;
+    }
+    // Decoder planes use code / 2^depth. A reconstructed FEL plane uses
+    // normalized storage with the reciprocal factor applied to its offsets.
+    for (int depth = 10; depth <= 12; depth += 2) {
+        for (int normalized = 0; normalized <= 1; normalized++) {
+            struct pl_dovi_metadata codes = cb1;
+            codes.cb1_normalized = normalized;
+            const float scale = normalized ? 1 - ldexpf(1, -depth) : 1;
+            codes.nonlinear_offset[0] = scale / 16;
+            codes.nonlinear_offset[1] = codes.nonlinear_offset[2] = scale / 2;
+            struct pl_color_repr input = {
+                .sys = PL_COLOR_SYSTEM_DOLBYVISION, .dovi = &codes,
+                .bits = {.sample_depth = depth, .color_depth = depth},
+            };
+            float origin[3];
+            pl_transform3x3 tr = pl_color_repr_decode_origin(&input, NULL, origin);
+            for (int c = 0; c < 3; c++) {
+                REQUIRE(origin[c] == (c == 0 ? 1.0f / 16 : 0.5f));
+                REQUIRE(tr.c[c] == -origin[c]);
+            }
+        }
+    }
+    for (int shift = 0; shift <= 6; shift += 6) {
+        struct pl_color_repr repr = {
+            .sys = PL_COLOR_SYSTEM_DOLBYVISION, .levels = PL_COLOR_LEVELS_FULL, .dovi = &cb1,
+            .bits = {.sample_depth = 16, .color_depth = 10, .bit_shift = shift},
+        };
+        pl_color_repr_normalize(&repr);
+        REQUIRE_CMP(repr.bits.sample_depth, ==, 16, "d");
+        REQUIRE_CMP(repr.bits.color_depth, ==, 16, "d");
+        REQUIRE_CMP(repr.bits.bit_shift, ==, 0, "d");
+        pl_color_repr_normalize(&repr);
+        pl_transform3x3 decoded = pl_color_repr_decode(&repr, NULL);
+        REQUIRE_FEQ(decoded.c[0], -32768.0f / 65535.0f, 1e-7f);
+    }
+#endif
     for (enum pl_color_system sys = 0; sys < PL_COLOR_SYSTEM_COUNT; sys++) {
         bool ycbcr = sys >= PL_COLOR_SYSTEM_BT_601 && sys <= PL_COLOR_SYSTEM_YCGCO_RO;
         REQUIRE_CMP(ycbcr, ==, pl_color_system_is_ycbcr_like(sys), "d");
@@ -327,6 +368,17 @@ int main()
         float min[4], max[4];
     } limit_tests[] = {
         {
+            .repr.sys = PL_COLOR_SYSTEM_RGB,
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .min  = BITVALUES(8,  16,  16,  16,   0),
+            .max  = BITVALUES(8, 235, 235, 235, 255),
+        }, {
+            .repr.sys = PL_COLOR_SYSTEM_RGB,
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .repr.bits = { .color_depth = 10, .sample_depth = 16, .bit_shift = 6 },
+            .min  = BITVALUES(16,  4096,  4096,  4096,     0),
+            .max  = BITVALUES(16, 60160, 60160, 60160, 65472),
+        }, {
             .repr.levels = PL_COLOR_LEVELS_LIMITED,
             .min  = BITVALUES(8,  16,  16,  16,   0),
             .max  = BITVALUES(8, 235, 240, 240, 255),

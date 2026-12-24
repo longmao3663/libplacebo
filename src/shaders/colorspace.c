@@ -23,6 +23,73 @@
 
 #include <libplacebo/shaders/colorspace.h>
 
+// Original ST2084 constants, guards and domain. Avoid a rounded near-unity root.
+// Fixed expm1 P5(z/16) seed and four doublings; analytic 1/n! coefficients,
+// bounded primitive approximation, not a fitted curve or an exact identity.
+static void cb1_pq_eotf(pl_shader sh, const char *signal)
+{
+    GLSL("{ for (int cb1_pq_i = 0; cb1_pq_i < 3; cb1_pq_i++) {\n"
+         "float cb1_pq_q = %s[cb1_pq_i];\n"
+         "if (cb1_pq_q <= 0.0) { %s[cb1_pq_i] = 0.0; } else {\n"
+         "float cb1_pq_log = log(cb1_pq_q), cb1_pq_z = cb1_pq_log / 78.84375, cb1_pq_y = cb1_pq_z / 16.0;\n"
+         "float cb1_pq_d = -cb1_pq_y * (1.0 + cb1_pq_y * (0.5 + cb1_pq_y * ((1.0/6.0) + cb1_pq_y * ((1.0/24.0) + cb1_pq_y/120.0))));\n"
+         "cb1_pq_d = cb1_pq_d * (2.0 - cb1_pq_d);\n"
+         "cb1_pq_d = cb1_pq_d * (2.0 - cb1_pq_d);\n"
+         "cb1_pq_d = cb1_pq_d * (2.0 - cb1_pq_d);\n"
+         "cb1_pq_d = cb1_pq_d * (2.0 - cb1_pq_d);\n"
+         "%s[cb1_pq_i] = max(0.1640625 - cb1_pq_d, 0.0) / (0.1640625 + 18.6875 * cb1_pq_d);\n"
+         "} } }\n"
+         "%s = pow(%s, vec3(1.0/0.1593017578125));\n",
+         signal, signal, signal, signal, signal);
+}
+
+static void cb1_pq_oetf(pl_shader sh, const char *signal)
+{
+    GLSL("{\n"
+         "vec3 v = pow(max(%s, 0.0), vec3(0.1593017578125));\n"
+         "v = vec3(1.0) - 0.1640625 * (vec3(1.0) - v) / (vec3(1.0) + 18.6875 * v);\n"
+         "vec3 v2=v*v, v4=v2*v2, v8=v4*v4, v16=v8*v8, v32=v16*v16, v64=v32*v32;\n"
+         "%s = ((v64*v8)*v4)*v2*pow(v, vec3(0.84375));\n"
+         "}\n", signal, signal);
+}
+
+static void cb1_colour_dense_eotf(pl_shader sh)
+{
+    if (SH_PARAMS(sh).cb1_stable_pq) {
+        cb1_pq_eotf(sh,"color.rgb");
+    } else {
+        GLSL("color.rgb = pow(max(color.rgb, 0.0), vec3(1.0/%f));   \n"
+             "color.rgb = max(color.rgb - vec3(%f), 0.0)            \n"
+             "             / (vec3(%f) - vec3(%f) * color.rgb);     \n"
+             "color.rgb = pow(color.rgb, vec3(1.0/%f));             \n",
+             PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1);
+    }
+}
+
+static bool cb1_colour_lookup(pl_shader sh, const struct pl_cb1_dovi_processing *p,
+                              bool encode)
+{
+    /* Public processing ABI: one 4096-entry table for each PQ direction. */
+    if (!p || !(p->groups & 8)) return false;
+    pl_tex texture = p->pq_texture[encode ? 1 : 0];
+    if (!texture) return false;
+    ident_t sample = sh_bind(sh, texture, PL_TEX_ADDRESS_CLAMP,
+                            PL_TEX_SAMPLE_LINEAR, "cb1_colour_lut", NULL, NULL, NULL);
+    const double domain[2][2] = {{0.02, 0.98}, {0.0000152587890625, 0.95}};
+    if (!encode) GLSL("vec3 cb1_pq_source=color.rgb;bool cb1_decode_coarse=false;\n");
+    GLSL("if(all(greaterThan(color.rgb,vec3("$"))) && all(lessThan(color.rgb,vec3("$")))){\n",
+         SH_FLOAT(domain[encode][0]), SH_FLOAT(domain[encode][1]));
+    GLSL(encode ? "vec3 cb1_pos=sqrt(sqrt(color.rgb));\n" :
+                  "cb1_decode_coarse=true;vec3 cb1_pos=color.rgb;\n");
+    GLSL("cb1_pos=(cb1_pos*4095.0+vec3(0.5))/4096.0;\ncolor.rgb=vec3(\n");
+    const char *lanes[] = {"r", "g", "b"};
+    for (int c = 0; c != 3; c++)
+        GLSL("texture("$",vec2(cb1_pos.%s,0.5)).r%s\n", sample, lanes[c], c == 2 ? ");" : ",");
+    GLSL("}else{\n");
+    return true;
+}
+
+
 void pl_shader_set_alpha(pl_shader sh, struct pl_color_repr *repr,
                          enum pl_alpha_mode mode)
 {
@@ -188,6 +255,40 @@ static inline void reshape_poly(pl_shader sh)
 {
     GLSL("s = (coeffs.z * s + coeffs.y) * s + coeffs.x; \n");
 }
+
+static bool reshape_univariate_mmr(pl_shader sh, const struct pl_reshape_data *comp,
+                                  int channel, float low, float high)
+{
+    if (comp->num_pivots != 2 || comp->method[0] != 1 ||
+        comp->mmr_order[0] < 1 || comp->mmr_order[0] > 3)
+        return false;
+    for (int order = 0; order < comp->mmr_order[0]; order++) {
+        for (int term = 0; term < 7; term++) {
+            if (term != channel && comp->mmr_coeffs[0][order][term] != 0.0f)
+                return false;
+        }
+    }
+
+    float values[4] = {comp->mmr_constant[0]};
+    for (int order = 0; order < comp->mmr_order[0]; order++)
+        values[order + 1] = comp->mmr_coeffs[0][order][channel];
+    ident_t coeff = sh_var(sh, (struct pl_shader_var) {
+        .var = pl_var_vec4("univariate_mmr"), .data = values,
+    });
+    float bounds[2] = {low, high};
+    ident_t limits = sh_var(sh, (struct pl_shader_var) {
+        .var = pl_var_vec2("univariate_bounds"), .data = bounds,
+    });
+    // Preserve order-by-order accumulation, not a Horner polynomial rewrite.
+    GLSL("{ float x = sig[%d]; s = "$".x; s += "$".y * x; \n",
+         channel, coeff, coeff);
+    if (comp->mmr_order[0] >= 2)
+        GLSL("float x2 = x * x; s += "$".z * x2; \n", coeff);
+    if (comp->mmr_order[0] >= 3)
+        GLSL("s += "$".w * (x2 * x); \n", coeff);
+    GLSL("color[%d] = clamp(s, "$".x, "$".y); } \n", channel, limits, limits);
+    return true;
+}
 #endif
 
 void sh_dovi_compose_nlq(pl_shader sh, const struct pl_dovi_metadata *data,
@@ -225,21 +326,65 @@ void sh_dovi_compose_nlq(pl_shader sh, const struct pl_dovi_metadata *data,
         .data = hdr_max,
     });
 
-    // LINEAR_DZ dequantization of the EL codes, rounded to integers after
-    // the resampling: rr = 0 gives no residual, otherwise
-    //   residual = sign(rr) * ((|rr| - 0.5) * slope + threshold)
-    // bounded by hdr_in_max
-#pragma GLSL /* sh_dovi_compose_nlq */                                  \
-    {                                                                   \
-    vec3 rr = round($el_signal().rgb - $off);                           \
-    vec3 res = sign(rr) * ((abs(rr) - 0.5) * $slp + $thr);              \
-    color.rgb += clamp(res, -$mx, $mx);                                 \
-    color.rgb = clamp(color.rgb, 0.0, 1.0);                             \
+    if (data->cb1_normalized) {
+        // The mapper folds code scaling and the half-code correction into
+        // these coefficients. Ignore cancellation noise around neutral.
+        GLSL("{ vec3 el = "$"().rgb; \n"
+             "vec3 centered = el - "$"; \n"
+             "vec3 noise = 2.384185791015625e-7 * max(abs(el), abs("$")); \n"
+             "centered = mix(centered, vec3(0.0), lessThanEqual(abs(centered), noise)); \n"
+             "vec3 residual = sign(centered) * (abs(centered) * "$" + "$"); \n",
+             el_signal, off, off, slp, thr);
+        if (data->cb1_native_bounds)
+            GLSL("residual = clamp(residual, -"$", "$"); \n", mx, mx);
+        GLSL("color.rgb += residual; } \n");
+    } else {
+        // Upstream libplacebo receives integer-domain EL samples.
+        GLSL("{ vec3 rr = round("$"().rgb - "$"); \n"
+             "vec3 residual = sign(rr) * ((abs(rr) - 0.5) * "$" + "$"); \n"
+             "color.rgb = clamp(color.rgb + clamp(residual, -"$", "$"), 0.0, 1.0); } \n",
+             el_signal, off, slp, thr, mx, mx);
     }
 #endif
 }
 
-void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
+/* Evaluate the processing ABI's axis tables and the remaining MMR cross terms.
+ * Keep axis/order accumulation and clamping identical to the numerical contract. */
+static bool cb1_reshape_texture(pl_shader sh, const struct pl_cb1_dovi_processing *p,
+                               const struct pl_reshape_data *curve, int channel, ident_t texture,
+                               float low, float high)
+{
+    if (!p || !texture) return false;
+    unsigned component = 1u << channel;
+    if (p->poly_components & component) {
+        ident_t row = SH_FLOAT((channel * 3 + 0.5) / 9.0);
+        ident_t lo = SH_FLOAT_DYN(low);
+        ident_t hi = SH_FLOAT_DYN(high);
+        GLSL("color[%d]=clamp(texture("$",vec2((sig[%d]*1023.0+0.5)/1024.0,"$")).r,"$","$");\n",
+             channel, texture, channel, row, lo, hi);
+        return true;
+    }
+    if (!(p->narrow_components & component)) return false;
+    GLSL("s="$";\n", SH_FLOAT_DYN(curve->mmr_constant[0]));
+    for (int axis = 0; axis != 3; axis++) {
+        ident_t row = SH_FLOAT((channel * 3 + axis + 0.5) / 9.0);
+        GLSL("s+=texture("$",vec2((sig[%d]*1023.0+0.5)/1024.0,"$")).r;\n", texture, axis, row);
+    }
+    GLSL("{vec4 cross1=vec4(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);\n");
+    const char *terms[] = {"cross1", "cross1*cross1", "cross1*cross1*cross1"};
+    for (int order = 0; order < curve->mmr_order[0]; order++) {
+        ident_t weights = sh_var(sh, (struct pl_shader_var){.var=pl_var_vec4("cb1_cross"),
+            .data=&curve->mmr_coeffs[0][order][3]});
+        GLSL("s+=dot("$",%s);\n", weights, terms[order]);
+    }
+    ident_t lo = SH_FLOAT_DYN(low);
+    ident_t hi = SH_FLOAT_DYN(high);
+    GLSL("color[%d]=clamp(s,"$","$");}\n", channel, lo, hi);
+    return true;
+}
+
+static void dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data,
+                         const struct pl_cb1_dovi_processing *processing)
 {
 #ifdef PL_HAVE_DOVI
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0) || !data)
@@ -250,7 +395,7 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
     float lo[3] = {0.0, 0.0, 0.0}, hi[3] = {1.0, 1.0, 1.0};
     for (int c = 0; c < 3; c++) {
         const struct pl_reshape_data *comp = &data->comp[c];
-        if (comp->num_pivots) {
+        if (comp->num_pivots && (!data->cb1_normalized || data->cb1_native_bounds)) {
             lo[c] = comp->pivots[0];
             hi[c] = comp->pivots[comp->num_pivots - 1];
         }
@@ -274,6 +419,11 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
 
     float coeffs_data[8][4];
     float mmr_packed_data[8*6][4];
+    ident_t mmr_lut=NULL_IDENT;
+    if (processing && (processing->groups&3) && processing->mmr_texture &&
+        (processing->narrow_components || processing->poly_components))
+        mmr_lut=sh_bind(sh,processing->mmr_texture,PL_TEX_ADDRESS_CLAMP,
+            PL_TEX_SAMPLE_LINEAR,"cb1_mmr",NULL,NULL,NULL);
 
     for (int c = 0; c < 3; c++) {
         const struct pl_reshape_data *comp = &data->comp[c];
@@ -281,6 +431,67 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
             continue;
 
         pl_assert(comp->num_pivots >= 2 && comp->num_pivots <= 9);
+        struct pl_reshape_data bounded;
+        if(data->cb1_native_bounds){
+            bounded=*comp;
+            bounded.pivots[0]=0;
+            bounded.pivots[bounded.num_pivots-1]=1;
+            comp=&bounded;
+        }
+        struct pl_reshape_data compact;
+        bool common_mmr = comp->num_pivots > 2 && comp->method[0] == 1;
+        for (int i = 1; common_mmr && i < comp->num_pivots - 1; i++)
+            common_mmr = comp->method[i] == 1 && comp->mmr_order[i] == comp->mmr_order[0] &&
+                !memcmp(&comp->mmr_constant[i], &comp->mmr_constant[0], sizeof(float)) &&
+                !memcmp(comp->mmr_coeffs[i], comp->mmr_coeffs[0], sizeof(comp->mmr_coeffs[0]));
+        if (common_mmr) {
+            // Identical intervals share coefficients and the original outer bounds.
+            compact = *comp;
+            compact.pivots[1] = comp->pivots[comp->num_pivots - 1];
+            compact.num_pivots = 2;
+            comp = &compact;
+        }
+        bool polynomial = comp->num_pivots > 2;
+        for (int i = 0; polynomial && i < comp->num_pivots - 1; i++)
+            polynomial = comp->method[i] == 0;
+        if (polynomial) {
+            compact = *comp;
+            int segments = 1;
+            for (int i = 1; i < comp->num_pivots - 1; i++) {
+                // Adjacent bit-identical polynomials share one interval.
+                if (!memcmp(comp->poly_coeffs[i], compact.poly_coeffs[segments - 1],
+                            sizeof(comp->poly_coeffs[i])))
+                    continue;
+                compact.pivots[segments] = comp->pivots[i];
+                memcpy(compact.poly_coeffs[segments], comp->poly_coeffs[i],
+                       sizeof(comp->poly_coeffs[i]));
+                segments++;
+            }
+            compact.pivots[segments] = comp->pivots[comp->num_pivots - 1];
+            compact.num_pivots = segments + 1;
+            comp = &compact;
+        }
+        // Identity segments need no coefficient selection or polynomial evaluation.
+        bool identity = comp->pivots[0] == 0.0f &&
+                        comp->pivots[comp->num_pivots - 1] == 1.0f;
+        for (int i = 0; identity && i < comp->num_pivots - 1; i++) {
+            identity = comp->method[i] == 0 &&
+                       comp->poly_coeffs[i][0] == 0.0f &&
+                       comp->poly_coeffs[i][1] == 1.0f &&
+                       comp->poly_coeffs[i][2] == 0.0f;
+        }
+        if (identity) {
+            GLSL("color[%d] = sig[%d]; \n", c, c);
+            continue;
+        }
+        const bool cb1_output_bounds = data->cb1_normalized && !data->cb1_native_bounds;
+        const float out_lo = cb1_output_bounds ? comp->pivots[0] : 0.0f;
+        const float out_hi = cb1_output_bounds ? comp->pivots[comp->num_pivots - 1] : 1.0f;
+        if (cb1_reshape_texture(sh, processing, comp, c, mmr_lut, out_lo, out_hi)) {
+            continue;
+        }
+        if (reshape_univariate_mmr(sh, comp, c, out_lo, out_hi))
+            continue;
         GLSL("s = sig[%d]; \n", c);
 
         // Prepare coefficients for GPU
@@ -357,19 +568,24 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
                 },
             });
 
-            // Efficiently branch into the correct set of coefficients
-            GLSL("#define test(i) bvec4(s >= "$"[i])                \n"
-                 "#define coef(i) "$"[i]                            \n"
-                 "coeffs = mix(mix(mix(coef(0), coef(1), test(0)),  \n"
-                 "                 mix(coef(2), coef(3), test(2)),  \n"
-                 "                 test(1)),                        \n"
-                 "             mix(mix(coef(4), coef(5), test(4)),  \n"
-                 "                 mix(coef(6), coef(7), test(6)),  \n"
-                 "                 test(5)),                        \n"
-                 "             test(3));                            \n"
-                 "#undef test                                       \n"
-                 "#undef coef                                       \n",
-                 pivots, coeffs);
+            if (comp->num_pivots <= 4) {
+                GLSL("coeffs = mix("$"[0], "$"[1], bvec4(s >= "$"[0])); \n",
+                     coeffs, coeffs, pivots);
+                if (comp->num_pivots == 4)
+                    GLSL("coeffs = mix(coeffs, "$"[2], bvec4(s >= "$"[1])); \n",
+                         coeffs, pivots);
+            } else {
+                // Select one segment with three comparisons instead of seven vec4 mixes.
+                GLSL("{                                                \n"
+                 "#define pivot(i) "$"[i]                          \n"
+                 "int segment = int(s >= pivot(3)) * 4;             \n"
+                 "segment += int(s >= pivot(segment + 1)) * 2;      \n"
+                 "segment += int(s >= pivot(segment));              \n"
+                 "coeffs = "$"[segment];                           \n"
+                 "#undef pivot                                      \n"
+                 "}                                                 \n",
+                     pivots, coeffs);
+            }
 
         } else {
 
@@ -410,7 +626,8 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
             GLSL("} \n");
         }
 
-        GLSL("color[%d] = clamp(s, 0.0, 1.0); \n", c);
+        GLSL("color[%d] = clamp(s, "$", "$"); \n", c,
+             SH_FLOAT_DYN(out_lo), SH_FLOAT_DYN(out_hi));
     }
 
     GLSL("} \n");
@@ -419,47 +636,75 @@ void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
 #endif
 }
 
-void pl_shader_decode_color_ex(pl_shader sh,
-                               const struct pl_color_decode_args *args)
+void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data)
 {
-    struct pl_color_repr *repr = args->repr;
-    const struct pl_color_adjustment *params = args->color_adjustment;
+    dovi_reshape(sh,data,NULL);
+}
 
+unsigned pl_cb1_processing_abi(void)
+{
+    return PL_CB1_PROCESSING_ABI;
+}
+
+unsigned pl_cb1_dovi_reference_abi(void)
+{
+    return PL_CB1_DOVI_REFERENCE_ABI;
+}
+
+void pl_shader_dovi_reconstruct(pl_shader sh, struct pl_color_repr *repr,
+                                 pl_shader enhancement_layer)
+{
+    pl_shader_dovi_reconstruct_ex(sh, repr, enhancement_layer, NULL);
+}
+
+void pl_shader_dovi_reconstruct_ex(pl_shader sh, struct pl_color_repr *repr,
+    pl_shader enhancement_layer, const struct pl_cb1_dovi_processing *processing)
+{
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
-
-    sh_describe(sh, "color decoding");
-    GLSL("// pl_shader_decode_color \n"
-         "{ \n");
-
-    if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION) {
-        // The reshaping maps the sample code divided by 2^BL_bit_depth
-        int depth;
-        float scale = pl_color_repr_code_scale(repr, &depth);
-        scale = ldexpf(scale, -depth);
-        GLSL("color.rgb *= vec3("$"); \n", SH_FLOAT(scale));
+    if (!repr || repr->sys != PL_COLOR_SYSTEM_DOLBYVISION || !repr->dovi) {
+        SH_FAIL(sh, "DOVI reconstruction requires source representation and metadata");
+        return;
     }
-
-    if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION)
-        pl_shader_dovi_reshape(sh, repr->dovi);
-
-    // Dolby Vision FEL composition
-    if (args->enhancement_layer && repr->sys == PL_COLOR_SYSTEM_DOLBYVISION &&
-        repr->dovi && repr->dovi->nlq_active)
-    {
-        ident_t el = sh_subpass(sh, args->enhancement_layer);
+    float scale;
+    if (repr->dovi->cb1_normalized) {
+        scale = pl_color_repr_normalize(repr);
+    } else {
+        int depth;
+        scale = pl_color_repr_code_scale(repr, &depth);
+        scale = ldexpf(scale, -depth);
+    }
+    GLSL("color.rgb *= vec3("$"); \n", SH_FLOAT(scale));
+    dovi_reshape(sh, repr->dovi, processing);
+    if (enhancement_layer && repr->dovi->nlq_active) {
+        ident_t el = sh_subpass(sh, enhancement_layer);
         if (!el) {
             SH_FAIL(sh, "Failed merging the enhancement layer shader");
             return;
         }
         sh_dovi_compose_nlq(sh, repr->dovi, el);
     }
+}
+
+void pl_shader_decode_color_ex(pl_shader sh,
+                               const struct pl_color_decode_args *args)
+{
+    struct pl_color_repr *repr = args->repr;
+    const struct pl_color_adjustment *params = args->color_adjustment;
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return;
+    sh_describe(sh, "color decoding");
+    GLSL("// pl_shader_decode_color \n"
+         "{ \n");
+    if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION)
+        pl_shader_dovi_reconstruct_ex(sh, repr, args->enhancement_layer, args->cb1_processing);
 
     enum pl_color_system orig_sys = repr->sys;
-    pl_transform3x3 tr = pl_color_repr_decode_ex(repr, pl_color_repr_decode_params(
+    float code_origin[3];
+    pl_transform3x3 tr = pl_color_repr_decode_origin(repr, pl_color_repr_decode_params(
         .adjustment = params,
         .primaries  = args->primaries,
-    ));
+    ), code_origin);
 
     if (memcmp(&tr, &pl_transform3x3_identity, sizeof(tr))) {
         ident_t cmat = sh_var(sh, (struct pl_shader_var) {
@@ -467,12 +712,26 @@ void pl_shader_decode_color_ex(pl_shader sh,
             .data = PL_TRANSPOSE_3X3(tr.mat.m),
         });
 
-        ident_t cmat_c = sh_var(sh, (struct pl_shader_var) {
-            .var  = pl_var_vec3("cmat_c"),
-            .data = tr.c,
-        });
+#ifdef PL_HAVE_DOVI
+        // Subtract the code origins before multiplication. Folding them into
+        // a per-row offset loses the common grey axis by cancellation.
+        if (orig_sys == PL_COLOR_SYSTEM_DOLBYVISION && repr->dovi->cb1_canonical_rgb &&
+            (!params || !memcmp(params, &pl_color_adjustment_neutral, sizeof(*params)))) {
+            ident_t origin = sh_var(sh, (struct pl_shader_var) {
+                .var = pl_var_vec3("dovi_origin"),
+                .data = code_origin,
+            });
+            GLSL("color.rgb = "$" * (color.rgb - "$"); \n", cmat, origin);
+        } else
+#endif
+        {
+            ident_t cmat_c = sh_var(sh, (struct pl_shader_var) {
+                .var  = pl_var_vec3("cmat_c"),
+                .data = tr.c,
+            });
 
-        GLSL("color.rgb = "$" * color.rgb + "$"; \n", cmat, cmat_c);
+            GLSL("color.rgb = "$" * color.rgb + "$"; \n", cmat, cmat_c);
+        }
     }
 
     switch (orig_sys) {
@@ -555,12 +814,64 @@ void pl_shader_decode_color_ex(pl_shader sh,
             { 0.017360633500538487, -0.047244531564539943,  1.0298894699757705},
         }};
 
-        pl_matrix3x3_mul(&dovi_lms2rgb, &repr->dovi->linear);
+        // The pinned CB1 reference uses its qualified matrix coefficients.
+        // Native decoding retains the newer upstream HPE inverse.
+        const bool cb1_dovi_path = args->cb1_processing || args->cb1_dovi_linear ||
+            repr->dovi->cb1_normalized || repr->dovi->cb1_canonical_rgb ||
+            SH_PARAMS(sh).cb1_stable_pq;
+        if (cb1_dovi_path)
+            dovi_lms2rgb = (pl_matrix3x3) {{
+                { 3.06441879, -2.16597676,  0.10155818},
+                {-0.65612108,  1.78554118, -0.12943749},
+                { 0.01736321, -0.04725154,  1.03004253},
+            }};
+
+        // The inverse of the matching quantized forward matrix gives
+        // identity. An independently rounded HPE inverse introduces a tint.
+        if (repr->dovi->cb1_canonical_rgb)
+            dovi_lms2rgb = pl_matrix3x3_identity;
+        else
+            pl_matrix3x3_mul(&dovi_lms2rgb, &repr->dovi->linear);
         ident_t mat = sh_var(sh, (struct pl_shader_var) {
             .var = pl_var_mat3("lms2rgb"),
             .data = PL_TRANSPOSE_3X3(dovi_lms2rgb.m),
         });
 
+        if (cb1_dovi_path) {
+        // PQ EOTF
+        if (!repr->dovi->cb1_normalized)
+            GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
+        bool coarse_decode=cb1_colour_lookup(sh,args->cb1_processing,false);
+        cb1_colour_dense_eotf(sh);
+        if (coarse_decode) GLSL("}\n");
+        // LMS matrix
+        GLSL("color.rgb = "$" * color.rgb; \n", mat);
+        if (coarse_decode) {
+            /* Cancellation before PQ encoding amplifies small linear errors. */
+            GLSL("if(cb1_decode_coarse && any(lessThan(color.rgb,vec3(0.001)))) {\n"
+                 "color.rgb=cb1_pq_source;\n");
+            cb1_colour_dense_eotf(sh);
+            GLSL("color.rgb = "$" * color.rgb;\n}\n",mat);
+        }
+        if (args->cb1_dovi_linear) {
+            // Match pl_shader_linearize(PQ): 203-nit-relative linear RGB.
+            GLSL("color.rgb = max(color.rgb, 0.0) * vec3(%f); \n",
+                 10000.0 / PL_COLOR_SDR_WHITE);
+        } else {
+            // PQ OETF
+            bool coarse_encode=cb1_colour_lookup(sh,args->cb1_processing,true);
+            if (SH_PARAMS(sh).cb1_stable_pq) {
+                cb1_pq_oetf(sh, "color.rgb");
+            } else {
+                GLSL("color.rgb = pow(max(color.rgb, 0.0), vec3(%f));       \n"
+                     "color.rgb = (vec3(%f) + vec3(%f) * color.rgb)         \n"
+                     "             / (vec3(1.0) + vec3(%f) * color.rgb);    \n"
+                     "color.rgb = pow(color.rgb, vec3(%f));                 \n",
+                     PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2);
+            }
+            if (coarse_encode) GLSL("}\n");
+        }
+        } else {
         ident_t pq_eotf = sh_pq_eotf(sh, 3);
         ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
 #pragma GLSL                                                                    \
@@ -568,6 +879,7 @@ void pl_shader_decode_color_ex(pl_shader sh,
         /* LMS matrix */                                                        \
         color.rgb = $mat * color.rgb;                                           \
         color.rgb = $pq_eotf_inv(color.rgb);
+        }
         break;
 #else
         SH_FAIL(sh, "libplacebo was compiled without support for dolbyvision reshaping");
@@ -817,6 +1129,11 @@ void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
         GLSL("color.rgb = vec3(52.37/48.0) * pow(color.rgb, vec3(2.6));\n");
         goto scale_out;
     case PL_COLOR_TRC_PQ: {
+        if (SH_PARAMS(sh).cb1_stable_pq) {
+            cb1_pq_eotf(sh, "color.rgb");
+            GLSL("color.rgb *= vec3(%f);\n", 10000.0 / PL_COLOR_SDR_WHITE);
+            return;
+        }
         ident_t pq_eotf = sh_pq_eotf(sh, 3);
         // PQ's output range is 0-10000, but we need it to be relative to
         // to PL_COLOR_SDR_WHITE instead, so rescale
@@ -958,6 +1275,11 @@ void pl_shader_delinearize(pl_shader sh, const struct pl_color_space *csp)
              "                lessThanEqual(vec3(0.001953125), color.rgb));  \n");
         return;
     case PL_COLOR_TRC_PQ: {
+        if (SH_PARAMS(sh).cb1_stable_pq) {
+            GLSL("color.rgb *= vec3(1.0/%f);\n", 10000 / PL_COLOR_SDR_WHITE);
+            cb1_pq_oetf(sh, "color.rgb");
+            return;
+        }
         ident_t pq_eotf_inv = sh_pq_eotf_inv(sh, 3);
 #pragma GLSL                                                                    \
         color.rgb *= 1.0 / ${const float: 10000 / PL_COLOR_SDR_WHITE};          \
@@ -1184,9 +1506,35 @@ struct sh_color_map_obj {
     // Tone map state
     struct {
         struct pl_tone_map_params params;
+        float cb1_shape[3], shadow_offset, mid_bias;
+        struct pl_cb1_cm4 cm4;
+        struct pl_tone_map_params reference;
+        struct pl_cb1_luminance_curve authored, correction, uploaded;
         float exposure;                     // last dynamic-target exposure
+        unsigned mapping;
+        float mastering_peak, reference_white;
+        struct pl_cb1_compressor compressor;
+        struct pl_cb1_hdr_mapping hdr_mapping;
+        struct pl_cb1_quick_tone source_tone;
         pl_shader_obj lut;
     } tone;
+
+    pl_shader_obj sdr_inverse_lut;
+
+    // Post-creative correction on a calibrated linear display target.
+    struct {
+        struct pl_tone_map_params reference;
+        struct pl_cb1_luminance_curve authored;
+        pl_shader_obj lut;
+        bool neutral;
+    } display_curve;
+
+    struct {
+        pl_shader_obj lut, imported_lut;
+        struct pl_cb1_processing luma_key;
+        uint64_t imported_id, imported_revision, imported_signature;
+        unsigned imported_count;
+    } processing;
 
     // Gamut map state
     struct {
@@ -1226,6 +1574,10 @@ static void sh_color_map_uninit(pl_gpu gpu, void *ptr)
 {
     struct sh_color_map_obj *obj = ptr;
     pl_shader_obj_destroy(&obj->tone.lut);
+    pl_shader_obj_destroy(&obj->display_curve.lut);
+    pl_shader_obj_destroy(&obj->sdr_inverse_lut);
+    pl_shader_obj_destroy(&obj->processing.lut);
+    pl_shader_obj_destroy(&obj->processing.imported_lut);
     pl_shader_obj_destroy(&obj->gamut.lut);
     pl_buf_destroy(gpu, &obj->peak.buf);
     pl_buf_destroy(gpu, &obj->peak.readback);
@@ -1872,6 +2224,20 @@ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
          lut);
 }
 
+struct tone_lut_params {
+    struct pl_tone_map_params tone;
+    float shape[3], shadow_offset, mid_bias;
+    struct pl_cb1_cm4 cm4;
+    struct pl_cb1_luminance_curve correction;
+    float exposure;
+    unsigned mapping;
+    float mastering_peak, reference_white, target_peak;
+    struct pl_cb1_compressor compressor;
+    struct pl_cb1_hdr_mapping hdr_mapping;
+    struct pl_cb1_quick_tone source_tone;
+    bool *valid;
+};
+
 static void ipt_convert(pl_shader sh, ident_t rgb2lms, ident_t lms2ipt,
                         bool declare)
 {
@@ -1916,10 +2282,886 @@ static void sample_feature_map(pl_shader sh, pl_tex feature_map)
          lowres, lowres, lowres, lowres);
 }
 
+#define CB1_CURVE_LUT_ENTRIES PL_CB1_DISPLAY_LUT_ENTRIES
+
+static bool cb1_curve_equal(const struct pl_cb1_luminance_curve *a,
+                            const struct pl_cb1_luminance_curve *b)
+{
+    return a->count == b->count && a->revision == b->revision &&
+           !memcmp(a->source, b->source, a->count * sizeof(float)) &&
+           !memcmp(a->output, b->output, a->count * sizeof(float));
+}
+
+// Anchor Q in a fixed reference response. Per-frame light statistics change
+// the underlying tone mapping, never the meaning of the authored nodes.
+static bool cb1_calibrate_curve(const struct pl_cb1_luminance_curve *curve,
+                                const struct pl_tone_map_params *reference,
+                                struct pl_cb1_luminance_curve *out)
+{
+    if (curve->count < 2 || curve->count > PL_ARRAY_SIZE(curve->source))
+        return false;
+    *out = (struct pl_cb1_luminance_curve) {.revision = curve->revision};
+    bool neutral = true;
+    float prev_pq = 0, prev_baseline_pq = 0;
+    const float cell = (reference->input_max-reference->input_min) / (CB1_CURVE_LUT_ENTRIES-1);
+
+    for (unsigned i = 0; i < curve->count; i++) {
+        float x = curve->source[i], y = curve->output[i];
+        if (!isfinite(x) || !isfinite(y) || x < 0 || x > 10000 || y < 0 || y > 10000 ||
+            (i && (x <= curve->source[i-1] || y < curve->output[i-1])))
+            return false;
+        float pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, x);
+        float input_pq = PL_CLAMP(pq, reference->input_min, reference->input_max);
+        pq = pl_tone_map_sample(input_pq, reference);
+        float baseline = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq);
+        if (!isfinite(baseline))
+            return false;
+        if (out->count && baseline <= out->source[out->count-1]) {
+            if (y != out->output[out->count-1])
+                return false;
+            continue;
+        }
+        const float mapped_cell = (reference->output_max-reference->output_min) / (CB1_CURVE_LUT_ENTRIES-1);
+        if (out->count && y != out->output[out->count-1] &&
+            (input_pq-prev_pq < 2*cell || pq-prev_baseline_pq < 2*mapped_cell))
+            return false;
+        prev_pq = input_pq;
+        prev_baseline_pq = pq;
+        neutral &= fabsf(baseline - y) <= fmaxf(1e-5f, y * 5e-5f);
+        out->source[out->count] = baseline;
+        out->output[out->count++] = y;
+    }
+    if (neutral)
+        out->count = 0;
+    return true;
+}
+
+static bool cb1_apply_curve(float *values, size_t size,
+                            const struct pl_cb1_luminance_curve *q)
+{
+    size_t cell[16] = {0};
+    float fraction[16] = {0};
+    // Locate each kink on this frame's native baseline before overwriting
+    // it. A uniform LUT interpolates straight across an unaligned kink. Fit
+    // its two surrounding texels to pass through the exact requested light.
+    size_t k = 1;
+    float previous_pos = -INFINITY, previous_y = 0;
+    for (unsigned j = 1; j < q->count; j++) {
+        float b = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, q->source[j]);
+        while (k < size && values[k] < b)
+            k++;
+        if (k < size && b > values[k-1] && values[k] > values[k-1]) {
+            cell[j] = k;
+            fraction[j] = (b-values[k-1]) / (values[k]-values[k-1]);
+            float pos = (float)(k-1) + fraction[j];
+            if (pos-previous_pos < 2 && q->output[j] != previous_y)
+                return false;
+            previous_pos = pos;
+            previous_y = q->output[j];
+        }
+    }
+    unsigned hi = 1;
+    for (size_t i = 0; i < size; i++) {
+        float x = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, values[i]);
+        while (hi < q->count && x > q->source[hi])
+            hi++;
+        float y = q->output[q->count-1];
+        if (hi < q->count) {
+            float t = (x - q->source[hi-1]) / (q->source[hi] - q->source[hi-1]);
+            y = PL_MIX(q->output[hi-1], q->output[hi], PL_CLAMP(t, 0.0f, 1.0f));
+        }
+        values[i] = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, y);
+    }
+    for (unsigned j = 1; j < q->count; j++) {
+        k = cell[j];
+        if (!k)
+            continue;
+        float t = fraction[j];
+        float y = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, q->output[j]);
+        float lo = t > 0 ? (y-values[k-1]) / t : INFINITY;
+        float upper = t < 1 ? (values[k]-y) / (1-t) : INFINITY;
+        float slope = fmaxf(0, fminf(lo, upper));
+        values[k-1] = y - t*slope;
+        values[k] = y + (1-t)*slope;
+    }
+    return true;
+}
+
+
+static float cb1_expose_pq(float pq, float exposure)
+{
+    return pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                         pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq) * exposure);
+}
+
+static void shift_expert_shadows(float *values, const struct tone_lut_params *p)
+{
+    size_t cells = (p->tone.lut_size - 1) / 4;
+    if (!p->shadow_offset || cells < 2)
+        return;
+
+    const float step = (p->tone.input_max - p->tone.input_min) / (p->tone.lut_size - 1);
+    const float shift = PL_CLAMP(p->shadow_offset / (cells * step), -0.5f, 0.5f);
+    /* Warp the lower quarter of the input domain with fixed endpoints.
+     * Sample only untouched cells, including when scene offsets change sign. */
+    for (size_t j = 1; j < cells; j++) {
+        const size_t i = shift > 0 ? cells - j : j;
+        const float u = (float) i / cells, v = 1 - u;
+        const float at = i - cells * shift * u * v * v;
+        const size_t lo = (size_t) at;
+        values[i] = PL_MIX(values[lo], values[lo + 1], at - lo);
+    }
+}
+
+// Keep black fixed. Positive gain needs headroom at the display ceiling,
+// but a negative gain moves away from that ceiling, even at source white.
+// The two shoulders join the authored curve with a continuous tangent.
+static double cm4_sop(double x, const float shape[3])
+{
+    if (x <= 0)
+        return 0;
+    x = PL_MIN(x, 1.0);
+    const double v = x * (1.0 + shape[0]) + shape[1];
+    const double y = v <= 0 ? 0 : shape[2] ? pow(v, 1.0 + shape[2]) : v;
+    const double d = y - x, half = 0.5 * x * (d > 0 ? 1 - x : 1);
+    return fabs(d) <= half ? y : x + copysign(half * (2 - half / fabs(d)), d);
+}
+
+// A cubic on each side of the scene mean. The trim sets the derivative
+// at the mean and has zero value and derivative at both scene bounds.
+static double cm4_contrast(const struct tone_lut_params *p, size_t i)
+{
+    const struct pl_tone_map_params *t = &p->tone;
+    const double x = PL_MIX((double) t->input_min, t->input_max,
+                            (double) i / (t->lut_size - 1));
+    const double lo = PL_MAX(t->input_min, p->cm4.min_pq / 4095.0);
+    const double hi = p->cm4.max_pq / 4095.0;
+    if (hi <= lo)
+        return 0;
+    // At a boundary only the empty side collapses. Keep the opposite lobe.
+    const double avg = PL_CLAMP(t->input_avg, lo, hi);
+    const double d = x - avg;
+    const double span = d < 0 ? avg - lo : hi - avg;
+    if (fabs(d) >= span)
+        return 0;
+    const double u = 1 - fabs(d) / span;
+    return p->mid_bias * d * u * u;
+}
+
+// The base curve can be very shallow under heavy compression. Reduce the
+// trim only when an adjacent LUT pair would reverse luminance ordering.
+static double cm4_contrast_limit(const float *values, const struct tone_lut_params *p)
+{
+    double strength = 1, prev = cm4_contrast(p, 0);
+    for (size_t i = 1; i < p->tone.lut_size; i++) {
+        const double next = cm4_contrast(p, i);
+        const double step = (double) values[i] - values[i - 1];
+        if (prev > next && step < strength * (prev - next))
+            strength = PL_MAX(0.0, step / (prev - next));
+        prev = next;
+    }
+    return strength;
+}
+
 static void fill_tone_lut(void *data, const struct sh_lut_params *params)
 {
-    const struct pl_tone_map_params *lut_params = params->priv;
-    pl_tone_map_generate(data, lut_params);
+    const struct tone_lut_params *p = params->priv;
+    float *values = data;
+    if (pl_cb1_hdr_mapping_active(p->hdr_mapping)) {
+        const float black = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_min);
+        for (size_t i = 0; i < p->tone.lut_size; i++) {
+            const float pq = (float) i / (p->tone.lut_size - 1);
+            const float input = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq);
+            const float corrected = pl_cb1_source_tone_nits(&p->source_tone, input);
+            const float output = pl_cb1_mastered_base(p->hdr_mapping.mode) ?
+                pl_cb1_mastered_mapping_sample(p->hdr_mapping, corrected, black) :
+                pl_cb1_hdr_mapping_sample(p->hdr_mapping, corrected);
+            values[i] = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, fmaxf(black, output));
+        }
+        return;
+    }
+    if (p->compressor.ratio) {
+        const float black = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_min);
+        const float peak = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_max);
+        for (size_t i = 0; i < p->tone.lut_size; i++) {
+            const float pq = (float) i / (p->tone.lut_size - 1);
+            const float nits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq);
+            const float output = pl_cb1_compressor_sample(p->compressor, nits, black, peak);
+            values[i] = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, output);
+        }
+        return;
+    }
+    if (p->mapping) {
+        const float step = p->tone.input_max / (p->tone.lut_size - 1);
+        for (unsigned i = 0; i < p->tone.lut_size; i++) {
+            float input = pl_hdr_rescale(PL_HDR_PQ,PL_HDR_NITS,i*step), output;
+            if (!pl_cb1_processing_map(p->mapping,input,p->mastering_peak,
+                    p->target_peak,p->reference_white,&output)) {
+                *p->valid = false;
+                return;
+            }
+            values[i] = pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,output);
+        }
+    } else {
+        pl_tone_map_generate(data, &p->tone);
+        shift_expert_shadows(values, p);
+        if (!p->correction.count && !p->shape[0] && !p->shape[1] && !p->shape[2] && !p->mid_bias)
+            return;
+    }
+    const double low = p->tone.output_min, range = p->tone.output_max - low;
+    if (p->shape[0] || p->shape[1] || p->shape[2] || p->mid_bias) {
+        const bool scene_contrast = p->cm4.active && p->mid_bias &&
+            (p->cm4.has_scene_avg || p->tone.input_avg_present || p->tone.input_avg > 0);
+        const double strength = scene_contrast ? cm4_contrast_limit(values, p) : 0;
+        double pivot = 0;
+        if (p->mid_bias && !scene_contrast) {
+            // Keep the original half-light pivot in the normalized output PQ domain.
+            const float black = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_min);
+            const float peak = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_max);
+            pivot = (pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (black + peak) * 0.5f) - low) / range;
+        }
+        for (size_t i = 0; i < p->tone.lut_size; i++) {
+            const double delta = strength ? strength * cm4_contrast(p, i) : 0;
+            const double x = (values[i] + delta - low) / range, y = 1 - x;
+            const double bend = p->shape[1]*y + p->shape[0]*x - 4*p->shape[2]*x*y;
+            // Fixed endpoints/tangents guarantee a monotonic shaped curve.
+            double z = p->cm4.active ? cm4_sop(x, p->shape) : x + x*x*y*y*bend;
+            if (p->mid_bias && pivot > 0 && pivot < 1) {
+                // Unit slope at both endpoints, 1 + bias at the pivot.
+                // (1-u)^3 * (1-5u) stays in [-0.216, 1] on either side.
+                const double d = z - pivot;
+                const double u = fabs(d) / (d < 0 ? pivot : 1 - pivot);
+                const double w = (1 - u) * (1 - u);
+                z += p->mid_bias * d * w*w;
+            }
+            values[i] = low + range * z;
+        }
+    }
+    if (p->correction.count) {
+        // The ordinary film mapper stores a virtual target in its LUT and
+        // applies scene exposure on the shader. Compose in physical light so
+        // the user correction retains its reference under that exposure.
+        if (p->exposure != 1) {
+            for (size_t i = 0; i < p->tone.lut_size; i++)
+                values[i] = cb1_expose_pq(values[i], p->exposure);
+        }
+        *p->valid = cb1_apply_curve(values, p->tone.lut_size, &p->correction);
+        for (size_t i = 0; i < p->tone.lut_size; i++) {
+            if (p->exposure != 1)
+                values[i] = cb1_expose_pq(values[i], 1 / p->exposure);
+            values[i] = PL_CLAMP(values[i], p->tone.output_min, p->tone.output_max);
+        }
+    }
+}
+
+static void fill_display_curve(void *data, const struct sh_lut_params *params)
+{
+    const struct tone_lut_params *p = params->priv;
+    float *values = data;
+    const float step = p->tone.output_max / (params->width - 1);
+    for (unsigned i = 0; i < params->width; i++)
+        values[i] = i * step;
+    *p->valid = cb1_apply_curve(values, params->width, &p->correction);
+    // Linear gain in an output-PQ addressed LUT. The mapper can preserve
+    // chromaticity in one multiply instead of decoding PQ for each pixel.
+    for (unsigned i = 1; i < params->width; i++) {
+        float pq = PL_CLAMP(values[i], p->tone.output_min, p->tone.output_max);
+        values[i] = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq) /
+                    pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, i * step);
+    }
+    values[0] = values[1];
+}
+
+static struct pl_tone_map_params cb1_display_reference(
+    const struct pl_cb1_luminance_curve *authored, const struct pl_tone_map_params *tone)
+{
+    struct pl_tone_map_params ref = *tone;
+    ref.function = &pl_tone_map_st2094_10;
+    ref.hdr = (struct pl_hdr_metadata) {0};
+    ref.input_avg = ref.input_min = 0;
+    ref.input_avg_present = false;
+    ref.cb1_l3_mid = 0;
+    ref.input_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, authored->source[authored->count - 1]);
+    ref.lut_size = CB1_CURVE_LUT_ENTRIES;
+    pl_tone_map_params_infer(&ref);
+    ref.input_max = PL_MAX(ref.input_max, ref.output_max);
+    return ref;
+}
+
+enum pl_cb1_display_lut_status pl_cb1_display_curve_lut(float *gain, size_t entries,
+    const struct pl_cb1_luminance_curve *authored, const struct pl_tone_map_params *tone)
+{
+    if (!gain || entries != CB1_CURVE_LUT_ENTRIES || !tone ||
+        tone->input_scaling != PL_HDR_PQ || tone->output_scaling != PL_HDR_PQ ||
+        !(tone->output_min >= 0 && tone->output_max > tone->output_min && tone->output_max <= 1) ||
+        !authored || authored->count < 2 || authored->count > PL_ARRAY_SIZE(authored->source))
+        return PL_CB1_DISPLAY_LUT_INVALID;
+
+    bool valid = true;
+    struct tone_lut_params p = {.tone=cb1_display_reference(authored, tone), .valid=&valid};
+    if (!cb1_calibrate_curve(authored, &p.tone, &p.correction))
+        return PL_CB1_DISPLAY_LUT_INVALID;
+    if (!p.correction.count)
+        return PL_CB1_DISPLAY_LUT_NEUTRAL;
+    fill_display_curve(gain, &(struct sh_lut_params){.width=entries, .priv=&p});
+    return valid ? PL_CB1_DISPLAY_LUT_READY : PL_CB1_DISPLAY_LUT_INVALID;
+}
+
+bool pl_shader_cb1_display_curve(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_luminance_curve *authored, const struct pl_tone_map_params *tone,
+    const struct pl_raw_primaries *primaries)
+{
+    return pl_shader_cb1_display_curve_at_cap(sh,state,authored,tone,primaries,0);
+}
+
+bool pl_shader_cb1_display_curve_at_cap(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_luminance_curve *authored, const struct pl_tone_map_params *tone,
+    const struct pl_raw_primaries *primaries, float linear_cap)
+{
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0) || !state || !tone || !primaries ||
+        !authored || authored->count < 2 || authored->count > PL_ARRAY_SIZE(authored->source))
+        return false;
+    struct sh_color_map_obj *obj = SH_OBJ(sh, state, PL_SHADER_OBJ_COLOR_MAP,
+        struct sh_color_map_obj, sh_color_map_uninit);
+    if (!obj)
+        return false;
+    struct pl_tone_map_params ref = cb1_display_reference(authored, tone);
+    const bool changed = !pl_tone_map_params_equal(&ref, &obj->display_curve.reference) ||
+                         !cb1_curve_equal(authored, &obj->display_curve.authored);
+
+    bool valid = true;
+    struct tone_lut_params lut_params = {.tone=ref, .valid=&valid};
+    if (changed && !cb1_calibrate_curve(authored, &ref, &lut_params.correction))
+        return false;
+    const bool neutral = changed ? !lut_params.correction.count : obj->display_curve.neutral;
+    if (neutral) {
+        obj->display_curve.reference = ref;
+        obj->display_curve.authored = *authored;
+        obj->display_curve.neutral = true;
+        return true;
+    }
+
+    pl_fmt fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_FLOAT, 1, 32, 32,
+                             PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+    if (!fmt)
+        return false;
+    ident_t lut = sh_lut(sh, sh_lut_params(
+        .object = &obj->display_curve.lut,
+        .var_type = PL_VAR_FLOAT, .fmt = fmt, .lut_type = SH_LUT_TEXTURE,
+        .method = SH_LUT_LINEAR, .width = CB1_CURVE_LUT_ENTRIES, .comps = 1,
+        .update = changed, .dynamic = true, .fill = fill_display_curve, .priv = &lut_params,
+    ));
+    if (!lut || !valid) {
+        pl_shader_obj_destroy(&obj->display_curve.lut);
+        obj->display_curve.reference = (struct pl_tone_map_params) {0};
+        return false;
+    }
+    obj->display_curve.reference = ref;
+    obj->display_curve.authored = *authored;
+    obj->display_curve.neutral = false;
+
+    const pl_matrix3x3 xyz = pl_get_rgb2xyz_matrix(primaries);
+    const float peak = linear_cap>0 ? linear_cap :
+        pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, ref.output_max);
+    GLSL("{\nfloat cb1_y = dot(color.rgb, vec3("$","$","$"));\n"
+         "vec3 cb1_y_pq = vec3(max(cb1_y, 0.0) * %f);\n",
+         SH_FLOAT_DYN(xyz.m[1][0]), SH_FLOAT_DYN(xyz.m[1][1]), SH_FLOAT_DYN(xyz.m[1][2]),
+         PL_COLOR_SDR_WHITE / 10000);
+    cb1_pq_oetf(sh, "cb1_y_pq");
+    GLSL("float cb1_gain = "$"(clamp(cb1_y_pq.x * "$", 0.0, 1.0));\n"
+         "float cb1_max = max(max(color.r, color.g), color.b);\n"
+         "float cb1_limit = "$" / max(cb1_max, 1e-8);\n"
+         "bvec3 cb1_top = equal(color.rgb,vec3(cb1_max));\n"
+         "color.rgb *= min(cb1_gain,cb1_limit);\n",
+         lut, SH_FLOAT_DYN(1 / ref.output_max), SH_FLOAT_DYN(peak));
+    if (linear_cap>0)
+        GLSL("if(cb1_gain>=cb1_limit && cb1_max>0.0) "
+             "color.rgb=mix(color.rgb,vec3("$"),cb1_top);\n",SH_FLOAT_DYN(peak));
+    GLSL("}\n");
+    return !pl_shader_is_failed(sh);
+}
+
+float pl_cb1_standard_mapping_sample(enum pl_cb1_base_mode mode, float nits)
+{
+    if (nits <= 0)
+        return 0;
+    if (mode == PL_CB1_BASE_BT2408)
+        return fminf(203, nits * 2.03f);
+    const bool inverse = mode == PL_CB1_BASE_BT2446A_INVERSE;
+    const struct pl_tone_map_params params = {
+        .function = &pl_tone_map_bt2446a,
+        .constants = {PL_TONE_MAP_CONSTANTS},
+        .input_scaling = PL_HDR_NITS,
+        .output_scaling = PL_HDR_NITS,
+        .input_max = inverse ? 100 : 1000,
+        .output_max = inverse ? 1000 : 100,
+    };
+    return pl_tone_map_sample(nits, &params);
+}
+
+static void fill_sdr_inverse_lut(void *data, const struct sh_lut_params *params)
+{
+    float *gain = data;
+    for (unsigned i = 1; i < params->width; i++) {
+        const float x = (float) i / (params->width - 1);
+        const float nits = x * x * PL_CB1_SDR_SUPERWHITE_NITS;
+        gain[i] = pl_cb1_standard_mapping_sample(PL_CB1_BASE_BT2446A_INVERSE, nits) / nits;
+    }
+    gain[0] = gain[1];
+}
+
+bool pl_shader_cb1_sdr_preset(pl_shader sh, pl_shader_obj *state, enum pl_cb1_base_mode mode)
+{
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0) || !pl_cb1_standard_sdr_expansion(mode))
+        return false;
+
+    const float cap = (mode == PL_CB1_BASE_BT2408 ? 203 : 1000) / PL_COLOR_SDR_WHITE;
+    // The SDR hook supplies code-white-normalized linear RGB.
+    GLSL("{vec3 cb1_rgb=max(color.rgb,0.0)*"$"; float cb1_gain=2.03;\n",
+         SH_FLOAT(100.0f / PL_COLOR_SDR_WHITE));
+    if (mode == PL_CB1_BASE_BT2446A_INVERSE) {
+        struct sh_color_map_obj *obj = SH_OBJ(sh, state, PL_SHADER_OBJ_COLOR_MAP,
+            struct sh_color_map_obj, sh_color_map_uninit);
+        if (!obj)
+            return false;
+        ident_t lut = sh_lut(sh, sh_lut_params(
+            .object = &obj->sdr_inverse_lut, .var_type = PL_VAR_FLOAT,
+            .lut_type = SH_LUT_TEXTURE, .method = SH_LUT_LINEAR,
+            .width = CB1_CURVE_LUT_ENTRIES, .comps = 1,
+            .fill = fill_sdr_inverse_lut,
+        ));
+        if (!lut)
+            return false;
+        GLSL("float cb1_y=dot(cb1_rgb,vec3(.2627,.6780,.0593));\n"
+             "cb1_gain="$"(sqrt(clamp(cb1_y * "$",0.0,1.0)));\n",
+             lut, SH_FLOAT(PL_COLOR_SDR_WHITE / PL_CB1_SDR_SUPERWHITE_NITS));
+    }
+    GLSL("float cb1_top=max(max(cb1_rgb.r,cb1_rgb.g),cb1_rgb.b);\n"
+         "color.rgb=cb1_rgb*min(cb1_gain,"$"/max(cb1_top,1e-8));}\n", SH_FLOAT(cap));
+    return !pl_shader_is_failed(sh);
+}
+
+static void fill_processing_lut(void *data, const struct sh_lut_params *params)
+{
+    const struct pl_cb1_processing *p = params->priv;
+    float *values = data;
+    for (unsigned i = 0; i < params->width; i++) {
+        const float u = (float)i / (params->width - 1);
+        // Fourth-root address provides resolution at calibrated display black.
+        const float x = (u*u)*(u*u);
+        values[i] = pl_cb1_processing_luma(p,x);
+    }
+}
+
+static void fill_imported_processing_lut(void *data, const struct sh_lut_params *params)
+{
+    const struct pl_cb1_processing *p=params->priv;
+    float *values=data;
+    for (unsigned i=0;i<params->width;i++) {
+        for (unsigned c=0;c<3;c++)
+            values[4*i+c]=p->lut[3*i+c];
+        values[4*i+3]=1;
+    }
+}
+
+bool pl_shader_cb1_apply_processing(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_processing *p, const struct pl_raw_primaries *primaries,
+    float peak_nits)
+{
+    return pl_shader_cb1_apply_processing_at_cap(sh,state,p,primaries,
+        peak_nits,peak_nits/PL_COLOR_SDR_WHITE);
+}
+
+bool pl_shader_cb1_apply_processing_at_cap(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_processing *p, const struct pl_raw_primaries *primaries,
+    float peak_nits, float peak)
+{
+    return pl_shader_cb1_apply_processing_bounded(sh,state,p,primaries,peak_nits,peak,0);
+}
+
+bool pl_shader_cb1_apply_processing_bounded(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_processing *p, const struct pl_raw_primaries *primaries,
+    float peak_nits, float peak, float creative_peak_nits)
+{
+    if (!pl_cb1_processing_controls_valid(p))
+        return false;
+    if (!pl_cb1_processing_active(p))
+        return true;
+    if (!state || !primaries || !isfinite(peak_nits) || peak_nits <= 0 ||
+        !isfinite(peak) || peak <= 0 ||
+        !pl_cb1_quick_tone_matches_peak(p,peak_nits) || pl_cb1_processing_value(p,PL_CB1_TWEAK_MAPPING) ||
+        !sh_require(sh,PL_SHADER_SIG_COLOR,0,0))
+        return false;
+    const bool luma = pl_cb1_processing_luma_active(p);
+    const bool colour = pl_cb1_processing_stage_active(p,PL_CB1_COLOR_MASK);
+    const bool calibration = pl_cb1_processing_scalar_stage_active(p,PL_CB1_CALIBRATION_MASK);
+    const bool imported = p->lut_count != 0;
+    if (!imported)
+        peak = peak_nits/PL_COLOR_SDR_WHITE;
+    if (!luma && !colour && !calibration && !imported)
+        return true;
+    ident_t weights = NULL_IDENT;
+    if (luma || colour) {
+        const pl_matrix3x3 xyz = pl_get_rgb2xyz_matrix(primaries);
+        weights = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec3("cb1_processing_weights"),.data=xyz.m[1],.dynamic=true});
+    }
+    GLSL("{\nvec3 rgb = color.rgb / "$";\n",SH_FLOAT_DYN(peak));
+    // Near the ceiling subtract first. A reciprocal multiply can otherwise
+    // send the preceding representable value to 1, skipping the last segment
+    // of a narrow CLF. The difference near the cap is exact in binary32.
+    if (imported)
+        GLSL("rgb = mix(rgb,vec3(1.0)+(color.rgb-"$")/"$",greaterThan(rgb,vec3(0.5)));\n",
+             SH_FLOAT_DYN(peak),SH_FLOAT_DYN(peak));
+    // Before artistic stages, project out-of-gamut creative output at fixed
+    // luma, rather than change hue via independent channel clipping.
+    if (luma || colour) {
+        GLSL("float cb1_y = clamp(dot(rgb,"$"),0.0,1.0);\n"
+             "vec3 cb1_chroma = rgb-cb1_y;\n"
+             "vec3 cb1_bound = max(cb1_chroma / max(1.0-cb1_y,1e-10), -cb1_chroma / max(cb1_y,1e-10));\n"
+             "rgb = vec3(cb1_y) + cb1_chroma / max(1.0,max(cb1_bound.x,max(cb1_bound.y,cb1_bound.z)));\n",
+             weights);
+    }
+    ident_t lut = NULL_IDENT, imported_lut = NULL_IDENT;
+    if (luma || imported) {
+        struct sh_color_map_obj *obj = SH_OBJ(sh,state,PL_SHADER_OBJ_COLOR_MAP,
+            struct sh_color_map_obj,sh_color_map_uninit);
+        if (!obj)
+            return false;
+        if (luma) {
+            const struct pl_cb1_processing *key = &obj->processing.luma_key;
+            bool changed = !obj->processing.lut ||
+                memcmp(&p->quick,&key->quick,sizeof p->quick);
+            for (unsigned i = 0; !changed && i < PL_CB1_TWEAK_MAPPING; i++)
+                changed = pl_cb1_processing_value(p,i) != pl_cb1_processing_value(key,i);
+            pl_fmt fmt = pl_find_fmt(SH_GPU(sh),PL_FMT_FLOAT,1,32,32,PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_LINEAR);
+            if (!fmt)
+                return false;
+            lut = sh_lut(sh,sh_lut_params(
+                .object=&obj->processing.lut,.var_type=PL_VAR_FLOAT,.fmt=fmt,
+                .lut_type=SH_LUT_TEXTURE,.method=SH_LUT_LINEAR,.width=PL_CB1_LUT_MAX,.comps=1,
+                .update=changed,.dynamic=true,.fill=fill_processing_lut,.priv=(void *)p,
+            ));
+            if (!lut)
+                return false;
+            obj->processing.luma_key = *p;
+            obj->processing.luma_key.lut = NULL;
+        }
+        if (imported) {
+            // Profile revision changes can be unrelated to calibration. Only
+            // upload a different immutable sample grid; the domain uses uniforms.
+            const bool new_source = !obj->processing.imported_lut ||
+                !p->profile_id || !p->profile_revision ||
+                p->profile_id != obj->processing.imported_id ||
+                p->profile_revision != obj->processing.imported_revision ||
+                p->lut_count != obj->processing.imported_count;
+            uint64_t signature = obj->processing.imported_signature;
+            if (new_source) {
+                if (!pl_cb1_processing_valid(p))
+                    return false;
+                signature = pl_mem_hash(p->lut,p->lut_count*3*sizeof(float));
+            }
+            const bool changed = !obj->processing.imported_lut ||
+                signature != obj->processing.imported_signature ||
+                p->lut_count != obj->processing.imported_count;
+            // Imported calibration requires float interpolation, not the
+            // texture filter's implementation-dependent subtexel precision.
+            pl_fmt fmt = pl_find_fmt(SH_GPU(sh),PL_FMT_FLOAT,4,32,32,PL_FMT_CAP_SAMPLEABLE);
+            if (!fmt)
+                return false;
+            imported_lut = sh_lut(sh,sh_lut_params(
+                .object=&obj->processing.imported_lut,.var_type=PL_VAR_FLOAT,.fmt=fmt,
+                .lut_type=SH_LUT_TEXTURE,.method=SH_LUT_NONE,.width=p->lut_count,.comps=4,
+                .update=changed,.dynamic=true,.fill=fill_imported_processing_lut,.priv=(void *)p,
+            ));
+            if (!imported_lut)
+                return false;
+            obj->processing.imported_id = p->profile_id;
+            obj->processing.imported_revision = p->profile_revision;
+            obj->processing.imported_signature = signature;
+            obj->processing.imported_count = p->lut_count;
+        }
+    }
+    if (luma) {
+        GLSL("float cb1_mapped = "$"(sqrt(sqrt(cb1_y)));\n",lut);
+        if (creative_peak_nits > 0 && creative_peak_nits < peak * PL_COLOR_SDR_WHITE)
+            GLSL("cb1_mapped = min(cb1_mapped,"$");\n",
+                 SH_FLOAT_DYN(creative_peak_nits / (peak * PL_COLOR_SDR_WHITE)));
+        GLSL("cb1_chroma = cb1_y > 0.0 ? (rgb-cb1_y) * (cb1_mapped/cb1_y) : vec3(0.0);\n"
+             "cb1_bound = max(cb1_chroma / max(1.0-cb1_mapped,1e-10), -cb1_chroma / max(cb1_mapped,1e-10));\n"
+             "rgb = vec3(cb1_mapped) + cb1_chroma / max(1.0,max(cb1_bound.x,max(cb1_bound.y,cb1_bound.z)));\n");
+    }
+    if (colour) {
+        float packed[4][4]={{0}};
+        ident_t vars[4];
+        for (unsigned i = 0; i < 15; i++)
+            packed[i/4][i%4]=pl_cb1_processing_value(p,PL_CB1_TWEAK_SATURATION+i);
+        for (unsigned i = 0; i < 4; i++)
+            vars[i]=sh_var(sh,(struct pl_shader_var){
+                .var=pl_var_vec4("cb1_processing_values"),.data=packed[i],.dynamic=true});
+        GLSLH("%s",PL_CB1_COLOR_GLSL);
+        GLSL("rgb = cb1_processing_color(rgb,"$","$","$","$","$");\n",
+             weights,vars[0],vars[1],vars[2],vars[3]);
+    }
+    if (calibration) {
+        float gain[3], offset[3];
+        for (unsigned c = 0; c < 3; c++) {
+            gain[c] = pl_cb1_processing_value(p,PL_CB1_TWEAK_RED_GAIN+c);
+            offset[c] = pl_cb1_processing_value(p,PL_CB1_TWEAK_RED_OFFSET+c);
+        }
+        const float levels[3] = {
+            pl_cb1_processing_value(p,PL_CB1_TWEAK_WHITE_LEVEL),
+            pl_cb1_processing_value(p,PL_CB1_TWEAK_BLACK_LEVEL),
+            1 / pl_cb1_processing_value(p,PL_CB1_TWEAK_GAMMA),
+        };
+        ident_t g = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec3("cb1_calibration_gain"),.data=gain,.dynamic=true});
+        ident_t o = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec3("cb1_calibration_offset"),.data=offset,.dynamic=true});
+        ident_t v = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec3("cb1_calibration_levels"),.data=levels,.dynamic=true});
+        GLSLH("%s",PL_CB1_CALIBRATION_GLSL);
+        GLSL("rgb = cb1_processing_calibration(rgb,"$","$","$");\n",g,o,v);
+    }
+    if (imported) {
+        ident_t minimum = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec3("cb1_lut_min"),.data=p->lut_min,.dynamic=true});
+        ident_t maximum = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec3("cb1_lut_max"),.data=p->lut_max,.dynamic=true});
+        GLSL("vec3 cb1_lut_addr = clamp((rgb-"$")/("$"-"$"),0.0,1.0);\n"
+             "cb1_lut_addr = mix(cb1_lut_addr,vec3(0.0),lessThanEqual(rgb,"$"));\n"
+             "cb1_lut_addr = mix(cb1_lut_addr,vec3(1.0),greaterThanEqual(rgb,"$"));\n",
+             minimum,maximum,minimum,minimum,maximum);
+        if (p->lut_count == 2) {
+            GLSL("rgb = mix("$"(0).rgb,"$"(1).rgb,cb1_lut_addr);\n",
+                 imported_lut,imported_lut);
+        } else {
+            GLSL("vec3 pos = cb1_lut_addr * %d.0;\n"
+                 "ivec3 lo = ivec3(pos), hi = min(lo+ivec3(1),ivec3(%d));\n"
+                 "vec3 a = vec3("$"(lo.x).r,"$"(lo.y).g,"$"(lo.z).b);\n"
+                 "vec3 b = vec3("$"(hi.x).r,"$"(hi.y).g,"$"(hi.z).b);\n"
+                 "rgb = mix(a,b,fract(pos));\n",
+                 p->lut_count-1,p->lut_count-1,
+                 imported_lut,imported_lut,imported_lut,imported_lut,imported_lut,imported_lut);
+        }
+    }
+    GLSL("color.rgb = rgb * "$";\n}\n",SH_FLOAT_DYN(peak));
+    return !pl_shader_is_failed(sh);
+}
+
+static float processing_peak(struct pl_color_space *dst)
+{
+    float peak=0;
+    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(
+        .color=dst,.metadata=PL_HDR_METADATA_HDR10,.scaling=PL_HDR_NITS,.out_max=&peak));
+    return peak;
+}
+
+static void sample_studio_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_raw_primaries *primaries, const float rect[4], unsigned offset, float nits_per_unit)
+{
+    if (!buffer || !primaries || !sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return;
+    const int count = buffer->params.size >= PL_CB1_SCOPE_WORDS * sizeof(uint32_t)
+        ? PL_CB1_SCOPE_WORDS : 256 * PL_MIN(buffer->params.size / (256 * sizeof(uint32_t)), 3u);
+    if (offset + 256u > (unsigned) count)
+        return;
+    ident_t table = NULL_IDENT;
+    for (int i = 0; i < sh->descs.num; i++) {
+        const struct pl_shader_desc *d = &sh->descs.elem[i];
+        if (d->binding.object == buffer && d->desc.type == PL_DESC_BUF_STORAGE &&
+            d->num_buffer_vars == 1 && d->buffer_vars[0].var.dim_a == count) {
+            table = sh_ident_unpack(d->buffer_vars[0].var.name);
+            break;
+        }
+    }
+    if (!table) {
+        struct pl_buffer_var bins = {.var = pl_var_uint("cb1_studio_peak")};
+        bins.var.dim_a = count;
+        bins.layout = pl_std430_layout(0, &bins.var);
+        sh_desc(sh, (struct pl_shader_desc){
+            .desc = {.name="CB1StudioPeak", .type=PL_DESC_BUF_STORAGE,
+                     .access=PL_DESC_ACCESS_READWRITE},
+            .binding.object=buffer, .buffer_vars=&bins, .num_buffer_vars=1});
+        table = sh_ident_unpack(sh->descs.elem[sh->descs.num-1].buffer_vars[0].var.name);
+    }
+    const pl_matrix3x3 xyz = pl_get_rgb2xyz_matrix(primaries);
+    ident_t weights = sh_var(sh,(struct pl_shader_var){
+        .var=pl_var_vec3("studio_peak_weights"),.data=xyz.m[1],.dynamic=true});
+    int width = 0, height = 0;
+    pl_shader_output_size(sh, &width, &height);
+    if (count == PL_CB1_SCOPE_WORDS && (rect || (width > 0 && height > 0))) {
+        const float full[4] = {0, 0, width, height};
+        const float *bounds = rect ? rect : full;
+        const float span[2] = {bounds[2]-bounds[0], bounds[3]-bounds[1]};
+        if (span[0] <= 0.0f || span[1] <= 0.0f)
+            return;
+        const float dimensions[2] = {PL_CB1_SCOPE_WIDTH, PL_CB1_SCOPE_HEIGHT};
+        const float interval[2] = {dimensions[0]/span[0], dimensions[1]/span[1]};
+        ident_t area = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec4("studio_scope_area"),.data=bounds,.dynamic=true});
+        ident_t pitch = sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec2("studio_scope_pitch"),.data=interval,.dynamic=true});
+        // Only a pixel on the leading edge of each cell reaches storage.
+        // Onscreen's peak banks use the same samples while the analyzer is open.
+        GLSL("{vec2 pos=gl_FragCoord.xy; vec4 area="$";\n"
+             "if(all(greaterThanEqual(pos,area.xy))&&all(lessThan(pos,area.zw))){\n"
+             "vec2 sample_pos=(pos-area.xy)*"$";\n"
+             "if(all(lessThan(fract(sample_pos),"$"))){\n"
+             "uvec2 cell=min(uvec2(sample_pos),uvec2(%uu,%uu));\n"
+             "float scope_units=" $ ";\n"
+             "float luma=dot(color.rgb," $ ")*scope_units;\n"
+             "if(!isnan(luma)&&!isinf(luma)){\n"
+             "uint value=floatBitsToUint(max(0.0,luma))+1u;\n"
+             "atomicMax("$"[%uu+((cell.x+37u*cell.y)&255u)],value);\n",
+             area,pitch,pitch,PL_CB1_SCOPE_WIDTH-1,PL_CB1_SCOPE_HEIGHT-1,
+             SH_FLOAT_DYN(nits_per_unit),weights,table,offset);
+        if (offset != 0) {
+            const unsigned signal = offset == 256;
+            // The first valid sample records the matrix even if the scope origin is clipped.
+            const unsigned matrix = PL_CB1_SCOPE_MATRIX_START + signal * 9;
+            GLSL("if(atomicCompSwap("$"[%uu],0u,1u)==0u){\n",
+                 table,PL_CB1_SCOPE_MATRIX_READY+signal);
+            for (unsigned row = 0; row < 3; ++row) {
+                ident_t coefficients = sh_var(sh,(struct pl_shader_var){
+                    .var=pl_var_vec3("studio_scope_xyz"),.data=xyz.m[row],.dynamic=true});
+                for (unsigned col = 0; col < 3; ++col)
+                    GLSL("{ "$"[%uu]=floatBitsToUint("$"[%u]); }\n",
+                         table,matrix+row*3+col,coefficients,col);
+            }
+            GLSL("}\n");
+            const unsigned bank = signal * PL_CB1_SCOPE_PIXELS;
+            GLSL("uint scope_cell=cell.x+%uu*cell.y;\n"
+                 "atomicMax("$"[%uu+scope_cell],value);\n"
+                 "vec3 scope_rgb=clamp(color.rgb*(scope_units/10000.0),0.0,1.0);\n",
+                 PL_CB1_SCOPE_WIDTH,table,768+bank);
+            cb1_pq_oetf(sh, "scope_rgb");
+            // Zero is missing; a packed black RGB sample is one.
+            GLSL("uvec3 scope_code=uvec3(clamp(scope_rgb,0.0,1.0)*1023.0+0.5);\n"
+                 "uint scope_packed=scope_code.r|(scope_code.g<<10u)|(scope_code.b<<20u);\n"
+                 "atomicMax("$"[%uu+scope_cell],scope_packed+1u);\n",
+                 table,PL_CB1_SCOPE_RGB_START+bank);
+        }
+        GLSL("}}}}\n");
+        return;
+    }
+    // Sparse regular sample of the actual film shader; striped buckets avoid
+    // contention on a single global atomic. Zero is reserved for no sample.
+    GLSL("{ vec2 pos=gl_FragCoord.xy; uvec2 p=uvec2(pos); if (((p.x|p.y)&7u)==0u");
+    if (rect) {
+        ident_t area=sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec4("studio_peak_area"),.data=rect,.dynamic=true});
+        GLSL(" && all(greaterThanEqual(pos,"$".xy)) && all(lessThan(pos,"$".zw))",area,area);
+    }
+    GLSL(") {\n"
+         "float v=dot(color.rgb,"$ ")*"$";\n"
+         "if (!isnan(v) && !isinf(v)) atomicMax("$"[%uu+(((p.x>>3u)+37u*(p.y>>3u))&255u)],v<=0.0?1u:floatBitsToUint(v)+1u);\n"
+         "}}\n",weights,SH_FLOAT_DYN(nits_per_unit),table,offset);
+}
+
+void pl_shader_cb1_sample_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_raw_primaries *primaries, const float rect[4])
+{
+    sample_studio_peak(sh,buffer,primaries,rect,0,PL_COLOR_SDR_WHITE);
+}
+
+void pl_shader_cb1_sample_output_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_raw_primaries *primaries, const float rect[4])
+{
+    sample_studio_peak(sh,buffer,primaries,rect,256,PL_COLOR_SDR_WHITE);
+}
+
+void pl_shader_cb1_sample_source_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_color_space *source, bool prelinearized, const float rect[4])
+{
+    if (!buffer || buffer->params.size < 768 * sizeof(uint32_t))
+        return;
+    if (!prelinearized) {
+        GLSL("{ vec4 cb1_source_signal=color;\n");
+        pl_shader_linearize(sh,source);
+    }
+    float nits_per_unit = PL_COLOR_SDR_WHITE;
+    if (source->transfer != PL_COLOR_TRC_LINEAR && !pl_color_transfer_is_hdr(source->transfer)) {
+        // The SDR source graph uses 100 nits at signal white regardless of rendering white.
+        float nominal_white = 0;
+        pl_color_space_nominal_luma_ex(pl_nominal_luma_params(
+            .color = source, .metadata = PL_HDR_METADATA_HDR10,
+            .scaling = PL_HDR_NORM, .out_max = &nominal_white));
+        if (nominal_white > 0)
+            nits_per_unit = 100.0f / nominal_white;
+    }
+    sample_studio_peak(sh,buffer,pl_raw_primaries_get(source->primaries),rect,512,nits_per_unit);
+    if (!prelinearized)
+        GLSL("color=cb1_source_signal; }\n");
+}
+
+void pl_shader_cb1_dynamic_cap(pl_shader sh, float nits)
+{
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return;
+    GLSL("{float peak=max(max(color.r,color.g),max(color.b,1e-8));"
+         "color.rgb*=min(1.0,"$"/peak);}\n",SH_FLOAT_DYN(nits / PL_COLOR_SDR_WHITE));
+}
+
+void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_color_space *source, bool prelinearized, const float rect[4])
+{
+    if (!buffer || !sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return;
+    if (!prelinearized) {
+        GLSL("{vec4 cb1_dynamic_signal=color;\n");
+        pl_shader_linearize(sh, source);
+    }
+    struct pl_buffer_var bins = {.var = pl_var_uint("cb1_dynamic_histogram")};
+    bins.var.dim_a = PL_CB1_DYNAMIC_BINS;
+    bins.layout = pl_std430_layout(0, &bins.var);
+    sh_desc(sh, (struct pl_shader_desc){
+        .desc = {.name="CB1DynamicPeak", .type=PL_DESC_BUF_STORAGE,
+                 .access=PL_DESC_ACCESS_READWRITE},
+        .binding.object=buffer, .buffer_vars=&bins, .num_buffer_vars=1});
+    ident_t table = sh_ident_unpack(sh->descs.elem[sh->descs.num-1].buffer_vars[0].var.name);
+    const pl_matrix3x3 xyz = pl_get_rgb2xyz_matrix(pl_raw_primaries_get(source->primaries));
+    ident_t weights = sh_var(sh,(struct pl_shader_var){
+        .var=pl_var_vec3("dynamic_peak_weights"),.data=xyz.m[1],.dynamic=true});
+    // One deterministic sample per 16x16 tile. Cycle both phases across
+    // adjacent tiles. The phase matrix has an odd determinant, so each
+    // phase pair occurs once per 16x16 tile group, including diagonals.
+    GLSL("{vec2 pos=gl_FragCoord.xy; uvec2 p=uvec2(pos); uvec2 tile=p>>4u;"
+         "uvec2 phase=uvec2(5u*tile.y+2u*tile.x+8u,7u*tile.x+11u*tile.y+8u)&15u;"
+         "if(all(equal(p&15u,phase))");
+    if (rect) {
+        ident_t area=sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec4("dynamic_peak_area"),.data=rect,.dynamic=true});
+        GLSL(" && all(greaterThanEqual(pos,"$".xy)) && all(lessThan(pos,"$".zw))",area,area);
+    }
+    GLSL("){float v=dot(color.rgb,"$")*"$"; "
+         "if(!isinf(v)) atomicAdd("$"[v>0.001?%s:0u],1u);}}\n",
+         weights, SH_FLOAT_DYN(PL_COLOR_SDR_WHITE), table, PL_CB1_DYNAMIC_BIN_GLSL);
+    if (!prelinearized)
+        GLSL("color=cb1_dynamic_signal;}\n");
+}
+
+static bool apply_target_processing(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_processing *processing,struct pl_color_space *dst, pl_buf studio_peak,
+    const float rect[4], float creative_peak, bool dynamic_compression, ident_t expansion_bound)
+{
+    if (studio_peak)
+        pl_shader_cb1_sample_peak(sh,studio_peak,pl_raw_primaries_get(dst->primaries),rect);
+    // The profile/LUT lives in the shader's actual RGB channel basis, not
+    // the separate mastering-primaries gamut carried in signal metadata.
+    const float domain = processing_peak(dst);
+    if (pl_cb1_processing_active(processing) && !pl_shader_cb1_apply_processing_bounded(sh,state,processing,
+            pl_raw_primaries_get(dst->primaries),domain,domain/PL_COLOR_SDR_WHITE,creative_peak))
+        return false;
+    if (dynamic_compression)
+        pl_shader_cb1_dynamic_cap(sh, creative_peak);
+    if (expansion_bound) {
+        GLSL("{float peak=max(max(color.r,color.g),max(color.b,1e-8));"
+             "color.rgb*=min(1.0,"$"/peak);}", expansion_bound);
+    }
+    if (studio_peak)
+        pl_shader_cb1_sample_output_peak(sh,studio_peak,pl_raw_primaries_get(dst->primaries),rect);
+    return true;
 }
 
 static void fill_gamut_lut(void *data, const struct sh_lut_params *params)
@@ -1949,10 +3191,14 @@ static void fill_gamut_lut(void *data, const struct sh_lut_params *params)
     // Convert to 16-bit unsigned integer for GPU texture
     const float *in = tmp;
     uint16_t *out = data;
+    // Preserve the authored CB1 gamut LUT's established chroma quantization.
+    const int bias = lut_params->function == &pl_cb1_gamut_map_perceptual ? 32767 : 32768;
+    pl_assert(lut_params->lut_stride == 3);
+    pl_assert(params->comps == 4);
     for (int i = 0; i < lut_size; i++) {
         out[0] = PL_CLAMP(roundf(in[0] * UINT16_MAX), 0, UINT16_MAX);
-        out[1] = PL_CLAMP(roundf(in[1] * UINT16_MAX + 32768), 0, UINT16_MAX);
-        out[2] = PL_CLAMP(roundf(in[2] * UINT16_MAX + 32768), 0, UINT16_MAX);
+        out[1] = PL_CLAMP(roundf(in[1] * UINT16_MAX + bias), 0, UINT16_MAX);
+        out[2] = PL_CLAMP(roundf(in[2] * UINT16_MAX + bias), 0, UINT16_MAX);
         out[3] = 0;
         in  += 3;
         out += 4;
@@ -1961,13 +3207,138 @@ static void fill_gamut_lut(void *data, const struct sh_lut_params *params)
     pl_free(tmp);
 }
 
-void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
-                            const struct pl_color_map_args *args)
+unsigned pl_cb1_expert_tone_abi(void)
+{
+    return PL_CB1_EXPERT_TONE_ABI;
+}
+
+static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
+                               const struct pl_color_map_args *args,
+                               const struct pl_cb1_luminance_curve *authored, pl_buf studio_peak, const float rect[4],
+                               float shadow_offset, float mid_bias)
 {
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
+    const struct pl_cb1_processing *processing = authored ? authored->processing : NULL;
+    if (!pl_cb1_processing_controls_valid(processing)) {
+        SH_FAIL(sh,"Invalid CB1 processing controls");
+        return;
+    }
+    const unsigned mapping = pl_cb1_processing_value(processing,PL_CB1_TWEAK_MAPPING);
+    const struct pl_cb1_compressor compressor = authored ? authored->compressor : (struct pl_cb1_compressor){0};
+    const bool compression = compressor.ratio != 0;
+    const struct pl_cb1_hdr_mapping hdr_mapping = authored ? authored->hdr_mapping : (struct pl_cb1_hdr_mapping){0};
+    const bool creative = pl_cb1_hdr_mapping_active(hdr_mapping);
+    pl_buf dynamic_peak = authored ? authored->dynamic_peak : NULL;
+    if (!pl_cb1_hdr_mapping_valid(hdr_mapping) || (creative &&
+        (!args->state || compression || mapping || authored->count || args->cb1_tone_map ||
+         hdr_mapping.target_peak > args->dst.hdr.max_luma))) {
+        SH_FAIL(sh, "Invalid CB1 HDR base mapping");
+        return;
+    }
+    if (!pl_cb1_compressor_valid(compressor) || (compression &&
+        (!args->state || mapping || authored->count || args->cb1_tone_map))) {
+        SH_FAIL(sh, "Invalid CB1 source compressor");
+        return;
+    }
+    const float mastering_peak = authored ? authored->mastering_peak : 0;
+    const float reference_white = authored ? authored->reference_white_nits : 0;
+    struct pl_cb1_processing post_processing;
+    struct pl_cb1_quick_tone source_tone = {0};
+    if (hdr_mapping.mode == PL_CB1_BASE_IDENTITY && processing) {
+        post_processing = *processing;
+        source_tone = processing->quick;
+        post_processing.quick = (struct pl_cb1_quick_tone){0};
+        processing = &post_processing;
+    }
+    float requested_target = authored && authored->mapping_target_nits ?
+        authored->mapping_target_nits : args->dst.hdr.max_luma;
+    if (mapping) {
+        float unused;
+        if (!pl_cb1_processing_controls_valid(processing) || authored->count ||
+            args->cb1_tone_map || args->src.transfer != PL_COLOR_TRC_PQ ||
+            args->dst.transfer != PL_COLOR_TRC_PQ ||
+            requested_target > args->dst.hdr.max_luma ||
+            !pl_cb1_processing_map(mapping,0,mastering_peak,requested_target,reference_white,&unused)) {
+            SH_FAIL(sh,"Invalid CB1 mastering-relative metadata or competing authored mapping");
+            return;
+        }
+        post_processing = *processing;
+        post_processing.mask &= ~PL_CB1_TWEAK_BIT(PL_CB1_TWEAK_MAPPING);
+        processing = &post_processing;
+    }
+    if (authored && !authored->count)
+        authored = NULL;
+    if ((mapping || pl_cb1_processing_active(processing)) && !args->state) {
+        SH_FAIL(sh, "CB1 processing requires an owning shader state");
+        return;
+    }
+    const struct pl_tone_map_params *explicit_tone = args->cb1_tone_map;
+    if (shadow_offset && (!explicit_tone || explicit_tone->function != &pl_tone_map_st2094_10 ||
+                          !isfinite(shadow_offset) || fabsf(shadow_offset) > 1)) {
+        SH_FAIL(sh, "Invalid CB1 Expert source-black offset");
+        return;
+    }
+    if (authored && (!args->state || authored->count < 2 ||
+                     authored->count > PL_ARRAY_SIZE(authored->source))) {
+        SH_FAIL(sh, "CB1 luminance curve requires its own tone-mapping state");
+        return;
+    }
+    if (!isfinite(mid_bias) || mid_bias < -0.5f || mid_bias > 1.0f) {
+        SH_FAIL(sh, "Invalid CB1 Expert mid contrast");
+        return;
+    }
+    if (args->cb1_cm4.active && (!explicit_tone || args->cb1_cm4.max_pq > 4095 ||
+        args->cb1_cm4.min_pq > args->cb1_cm4.max_pq || fabsf(mid_bias) > 0.5f)) {
+        SH_FAIL(sh, "Invalid CB1 CM4 scene interval or contrast");
+        return;
+    }
+    bool shaped = mid_bias != 0;
+    for (int i = 0; i < 3; i++) {
+        if (!isfinite(args->cb1_tone_shape[i]) || fabsf(args->cb1_tone_shape[i]) > 1) {
+            SH_FAIL(sh, "Invalid explicit CB1 Expert curve control");
+            return;
+        }
+        shaped |= args->cb1_tone_shape[i] != 0;
+    }
+    if (shaped && !explicit_tone) {
+        SH_FAIL(sh, "CB1 Expert curve controls require an explicit curve");
+        return;
+    }
+    if (explicit_tone) {
+        const struct pl_tone_map_params *p = explicit_tone;
+        if (!args->state || p->input_scaling != PL_HDR_PQ || p->output_scaling != PL_HDR_PQ ||
+            (p->function != &pl_tone_map_st2094_10 && p->function != &pl_tone_map_clip) ||
+            !isfinite(p->input_min) || !isfinite(p->input_max) || !isfinite(p->input_avg) ||
+            !isfinite(p->output_min) || !isfinite(p->output_max) ||
+            p->input_min < 0 || p->input_min > p->output_min ||
+            p->input_max <= p->input_min || p->input_max > 1 ||
+            p->input_avg < 0 || p->input_avg > p->input_max ||
+            p->output_min < 0 || p->output_min >= p->output_max ||
+            p->output_max > p->input_max || p->lut_size < 2 || p->lut_size > 65536 ||
+            p->param != 0 || !isfinite(p->constants.knee_adaptation) ||
+            !isfinite(p->constants.knee_minimum) || !isfinite(p->constants.knee_maximum) ||
+            !isfinite(p->constants.knee_default) ||
+            p->constants.knee_adaptation < 0 || p->constants.knee_adaptation > 1 ||
+            p->constants.knee_minimum <= 0 || p->constants.knee_minimum >= .5f ||
+            p->constants.knee_maximum <= .5f || p->constants.knee_maximum >= 1 ||
+            p->constants.knee_default < p->constants.knee_minimum ||
+            p->constants.knee_default > p->constants.knee_maximum) {
+            SH_FAIL(sh, "Invalid explicit CB1 Expert tone curve or missing LUT state");
+            return;
+        }
+    }
 
     struct pl_color_space src = args->src, dst = args->dst;
+    params = PL_DEF(params, &pl_color_map_default_params);
+    const bool cb1_neutral_cm29 = params->cb1_neutral_cm29 &&
+        args->prelinearized && dst.transfer == PL_COLOR_TRC_LINEAR &&
+        src.primaries == PL_COLOR_PRIM_BT_2020 &&
+        isfinite(params->cb1_neutral_cm29_peak) &&
+        params->cb1_neutral_cm29_peak > 0.0f &&
+        params->cb1_neutral_cm29_peak <= 10000.0f;
+    const bool cb1_tone_path = creative || compression || mapping || explicit_tone || cb1_neutral_cm29 ||
+                               params->cb1_fp32_tone_lut || SH_PARAMS(sh).cb1_stable_pq;
     struct sh_color_map_obj *obj = NULL;
     if (args->state) {
         // Authored dynamic metadata takes precedence over the measurement,
@@ -1989,13 +3360,36 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     }
 
     pl_color_space_infer_map(&src, &dst);
-    if (pl_color_space_equal(&src, &dst)) {
+    pl_shader_cb1_sample_dynamic_peak(sh,dynamic_peak,&src,args->prelinearized,rect);
+    pl_shader_cb1_sample_source_peak(sh,studio_peak,&src,args->prelinearized,rect);
+    if (pl_color_space_equal(&src, &dst) && !cb1_neutral_cm29 && !explicit_tone && !authored && !mapping && !compression && !creative) {
+        if (pl_cb1_processing_active(processing)) {
+            if (!args->prelinearized)
+                pl_shader_linearize(sh,&src);
+            if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,0,false,0)) {
+                SH_FAIL(sh,"Failed CB1 display processing");
+                return;
+            }
+            pl_shader_delinearize(sh,&dst);
+            return;
+        }
+        // Observe an identity mapping without a PQ/linear round trip in the
+        // actual movie signal. The temporary color is only for the reduction.
+        if (studio_peak) {
+            if (!args->prelinearized) {
+                GLSL("{ vec4 cb1_peak_signal=color;\n");
+                pl_shader_linearize(sh,&src);
+            }
+            pl_shader_cb1_sample_peak(sh,studio_peak,pl_raw_primaries_get(dst.primaries),rect);
+            pl_shader_cb1_sample_output_peak(sh,studio_peak,pl_raw_primaries_get(dst.primaries),rect);
+            if (!args->prelinearized)
+                GLSL("color=cb1_peak_signal; }\n");
+        }
         if (args->prelinearized)
             pl_shader_delinearize(sh, &dst);
         return;
     }
 
-    params = PL_DEF(params, &pl_color_map_default_params);
     GLSL("// pl_shader_color_map \n"
          "{                      \n");
 
@@ -2026,6 +3420,12 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         .out_max    = &tone.output_max,
     ));
 
+    float out_min_phys = tone.output_min;
+    float dt_exposure = 1.0f;
+
+    if (explicit_tone) {
+        tone = *explicit_tone;
+    } else {
     pl_tone_map_params_infer(&tone);
 
     // Round sufficiently similar values
@@ -2052,7 +3452,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         // far above its CIE Y.
         const float scene_max = PL_MAX(src.hdr.scene_max[0],
                 PL_MAX(src.hdr.scene_max[1], src.hdr.scene_max[2]));
-        if (scene_max > 0) {
+        if (!cb1_tone_path && scene_max > 0) {
             tone.input_max = PL_MAX(tone.input_max,
                 pl_hdr_rescale(PL_HDR_NITS, tone.input_scaling, scene_max));
         }
@@ -2061,8 +3461,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     // Physical output floor: under an active dynamic target the curve maps
     // into a virtual range, and the display black adaptation must keep
     // referring to the display's real range.
-    const float out_min_phys = tone.output_min;
-    float dt_exposure = 1.0f;
+    out_min_phys = tone.output_min;
 
     float scene_avg = src.hdr.scene_avg;
     if (!(scene_avg > 0) && src.hdr.avg_pq_y > 0)
@@ -2074,7 +3473,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     // linearly: trading some average brightness buys headroom for the tone
     // mapping and the highlights, which gives far better results than
     // compressing e.g. a 10000 nits source directly into a 203 nits target.
-    if (obj && scene_avg > 0 && !params->inverse_tone_mapping &&
+    if (!cb1_tone_path && obj && scene_avg > 0 && !params->inverse_tone_mapping &&
         tone.input_max > tone.output_max + 1e-4f)
     {
         // Smooth maximum of the display peak and a fixed perceptual (PQ)
@@ -2114,24 +3513,107 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
             }
         }
     }
+    }
+
+    if (compression || creative) {
+        // Sample the single principal curve over the full PQ carrier.
+        tone.function = &pl_tone_map_clip;
+        tone.input_min = 0;
+        tone.input_max = 1;
+        if (creative)
+            tone.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, fmaxf(0, args->dst.hdr.min_luma));
+        tone.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                                         creative ? hdr_mapping.target_peak : requested_target);
+        tone.input_avg = 0;
+        tone.input_avg_present = false;
+        tone.cb1_l3_mid = 0;
+        tone.hdr = (struct pl_hdr_metadata){0};
+        tone.lut_size = CB1_CURVE_LUT_ENTRIES;
+    }
+    if (mapping) {
+        // This LUT replaces the recipe's principal mapper, never cascades a
+        // second mapping. Mastering range is independent of scene statistics.
+        tone.function = &pl_tone_map_clip;
+        tone.input_min = tone.output_min = 0;
+        tone.input_max = pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,
+            mapping == 1 ? fmaxf(mastering_peak,requested_target) : mastering_peak);
+        tone.output_max = pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,requested_target);
+        tone.input_avg = 0;
+        tone.input_avg_present = false;
+        tone.cb1_l3_mid = 0;
+        tone.hdr = (struct pl_hdr_metadata){0};
+        tone.lut_size = CB1_CURVE_LUT_ENTRIES;
+    }
+    const struct pl_cb1_luminance_curve *correction = NULL;
+    if (authored) {
+        struct pl_tone_map_params ref = tone;
+        ref.hdr = (struct pl_hdr_metadata) {0};
+        ref.input_avg = 0;
+        ref.input_avg_present = false;
+        ref.cb1_l3_mid = 0;
+        // A fixed Expert reference defines the editor knots; L1 and L2 from
+        // the current image shape the scene LUT before applying the correction.
+        if (explicit_tone)
+            ref.function = &pl_tone_map_st2094_10;
+        if (dt_exposure != 1) {
+            ref.output_min = out_min_phys;
+            ref.output_max = cb1_expose_pq(tone.output_max, dt_exposure);
+        }
+        // A saved curve spans its author's entire source-light domain. A
+        // lower mastering or scene peak describes this frame and must not
+        // collapse distinct reference nodes above it. Keep tone untouched:
+        // the rendered LUT remains Q(native mapping for the current frame).
+        ref.input_min = 0;
+        ref.input_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                                       authored->source[authored->count - 1]);
+        pl_tone_map_params_infer(&ref);
+        ref.input_max = PL_MAX(ref.input_max, ref.output_max);
+        if (!pl_tone_map_params_equal(&ref, &obj->tone.reference) ||
+            !cb1_curve_equal(authored, &obj->tone.authored)) {
+            struct pl_cb1_luminance_curve calibrated;
+            if (!cb1_calibrate_curve(authored, &ref, &calibrated)) {
+                SH_FAIL(sh, "Incompatible points on CB1 luminance reference curve");
+                return;
+            }
+            obj->tone.reference = ref;
+            obj->tone.authored = *authored;
+            obj->tone.authored.processing = NULL;
+            obj->tone.correction = calibrated;
+        }
+        if (obj->tone.correction.count) {
+            correction = &obj->tone.correction;
+            tone.lut_size = CB1_CURVE_LUT_ENTRIES;
+        } else if (!explicit_tone && !pl_cb1_processing_active(processing) && pl_color_space_equal(&src, &dst)) {
+            if (args->prelinearized)
+                pl_shader_delinearize(sh, &dst);
+            GLSL("}\n");
+            return;
+        }
+    }
+
 
     const int *lut3d_size_def = pl_color_map_default_params.lut3d_size;
     // Tone mapping and the gamut-mapping source extent share this space
     pl_matrix3x3 space_mat;
-    const bool use_mast_space = use_mastering_space(&src, &space_mat);
+    const bool use_mast_space = !cb1_tone_path && use_mastering_space(&src, &space_mat);
     const struct pl_raw_primaries *src_space = use_mast_space
         ? &src.hdr.prim : pl_raw_primaries_get(src.primaries);
 
     struct pl_gamut_map_params gamut = {
         .function        = PL_DEF(params->gamut_mapping, &pl_gamut_map_clip),
         .constants       = params->gamut_constants,
-        .input_gamut     = *src_space,
+        .input_gamut     = cb1_neutral_cm29 ?
+                           *pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020) :
+                           cb1_tone_path ? src.hdr.prim : *src_space,
         .output_gamut    = dst.hdr.prim,
         .lut_size_I      = PL_DEF(params->lut3d_size[0], lut3d_size_def[0]),
         .lut_size_C      = PL_DEF(params->lut3d_size[1], lut3d_size_def[1]),
         .lut_size_h      = PL_DEF(params->lut3d_size[2], lut3d_size_def[2]),
         .lut_stride      = 3,
     };
+
+    if (cb1_tone_path && gamut.function == &pl_gamut_map_perceptual)
+        gamut.function = &pl_cb1_gamut_map_perceptual;
 
     float src_peak_static;
     pl_color_space_nominal_luma_ex(pl_nominal_luma_params(
@@ -2188,7 +3670,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         pl_unreachable();
     }
 
-    bool can_fast = !params->force_tone_mapping_lut;
+    bool can_fast = !creative && !compression && !mapping && !params->force_tone_mapping_lut && !explicit_tone && !correction;
     if (!args->state) {
         // No state object provided, forcibly disable advanced methods
         can_fast = true;
@@ -2203,15 +3685,41 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         gamut_fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_FLOAT, 4, 16, 32, PL_FMT_CAP_LINEAR);
     if (!gamut_fmt) {
         gamut.function = &pl_gamut_map_saturation;
-        can_fast = true;
+        can_fast = !creative && !compression && !mapping && !explicit_tone && !correction;
     }
 
-    bool need_tone_map = !pl_tone_map_params_noop(&tone) ||
-                         dt_exposure != 1.0f;
-    bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
+    // An explicit player-led curve also bounds pixels outside the declared
+    // scene range, even when its scalar mapping is otherwise an identity.
+    bool need_tone_map = creative || compression || mapping || correction || explicit_tone ||
+                         !pl_tone_map_params_noop(&tone) || dt_exposure != 1.0f;
+    // IPT intensity compression can leave saturated highlights outside the SDR
+    // target volume even when the source and destination primaries match.
+    const bool fixed_sdr = src.transfer == PL_COLOR_TRC_PQ &&
+        (dst.transfer == PL_COLOR_TRC_GAMMA22 || dst.transfer == PL_COLOR_TRC_GAMMA24) &&
+        (pl_cb1_mastered_base(hdr_mapping.mode) || hdr_mapping.compressor.ratio > 0) &&
+        gamut.function == &pl_cb1_gamut_map_perceptual;
+    bool need_gamut_map = fixed_sdr || !pl_gamut_map_params_noop(&gamut);
+    bool cb1_direct_rgb_output = cb1_neutral_cm29 && !creative && !compression && !mapping && !correction &&
+                                 !need_gamut_map && src.primaries == dst.primaries;
 
     if (!args->prelinearized)
         pl_shader_linearize(sh, &src);
+
+    const bool dynamic = creative && pl_cb1_dynamic_mapping(hdr_mapping.mode);
+    const bool limits_output = pl_cb1_mapping_limits_output(hdr_mapping);
+    ident_t expansion_bound = 0;
+    if (dynamic && !limits_output) {
+        // Preserve highlights already above the expansion target, as in the direct Kodi shader.
+        expansion_bound = sh_fresh(sh, "cb1_expansion_bound");
+        GLSL("float "$"=max(max(color.r,max(color.g,color.b)),"$");",
+             expansion_bound, SH_FLOAT_DYN(hdr_mapping.target_peak / PL_COLOR_SDR_WHITE));
+    }
+
+    // Preserve the neutral CM29 first-map clamp before any fast return.
+    if (cb1_neutral_cm29 && !need_tone_map) {
+        GLSL("color.rgb = clamp(color.rgb, 0.0, %f);\n",
+             params->cb1_neutral_cm29_peak / PL_COLOR_SDR_WHITE);
+    }
 
     pl_matrix3x3 rgb2lms = pl_ipt_rgb2lms(pl_raw_primaries_get(src.primaries));
     pl_matrix3x3 lms2rgb = pl_ipt_lms2rgb(pl_raw_primaries_get(dst.primaries));
@@ -2246,7 +3754,7 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     // Mastering-peak soft clip: reproduce the as-mastered appearance by
     // folding per-channel excursions above the mastering display's peak
     // back toward it.
-    float mclip = PL_CLAMP(params->mastering_clip, 0.0f, 1.0f);
+    float mclip = cb1_tone_path ? 0.0f : PL_CLAMP(params->mastering_clip, 0.0f, 1.0f);
     const float master_nits = args->src.hdr.max_luma;
     if (mclip > 0.0f && master_nits > 0.0f && master_nits < 9999.0f &&
         obj && obj->peak.max_y_pq > 0.0f)
@@ -2280,7 +3788,20 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
 
     // Full path: convert input from normalized RGB to IPT
     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
-    ipt_convert(sh, rgb2lms_i, lms2ipt, true);
+    const bool preserve_gray = explicit_tone ||
+        ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq);
+    if (preserve_gray)
+        GLSL("bool cb1_gray = color.r == color.g && color.g == color.b;\n");
+    if (SH_PARAMS(sh).cb1_stable_pq) {
+        GLSL("vec3 lms = "$" * color.rgb;\n", rgb2lms_i);
+        if (preserve_gray)
+            GLSL("if (cb1_gray) lms = color.rgb;\n");
+        GLSL("vec3 lmspq = %f * lms;\n", PL_COLOR_SDR_WHITE / 10000);
+        cb1_pq_oetf(sh, "lmspq");
+        GLSL("vec3 ipt = "$" * lmspq;\n", lms2ipt);
+    } else {
+        ipt_convert(sh, rgb2lms_i, lms2ipt, true);
+    }
 
     if (params->show_clipping) {
         const float eps = 1e-6f;
@@ -2331,20 +3852,70 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
         } else {
 
             pl_assert(obj);
+            const bool authored_lut = creative || compression || mapping || correction;
+            pl_fmt tone_fmt = (authored_lut || params->cb1_fp32_tone_lut) ?
+                pl_find_fmt(SH_GPU(sh), PL_FMT_FLOAT, 1, 32, 32,
+                            PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR) : NULL;
+            if ((authored_lut || params->cb1_fp32_tone_lut) && !tone_fmt) {
+                SH_FAIL(sh, "CB policy requires FP32 linear tone-LUT storage!");
+                return;
+            }
+            bool valid = true;
+            struct tone_lut_params lut_params = {.tone=tone,.exposure=dt_exposure,.valid=&valid,
+                .mapping=mapping,.mastering_peak=mastering_peak,.reference_white=reference_white,
+                .target_peak=requested_target,.compressor=compressor,.hdr_mapping=hdr_mapping,
+                .source_tone=source_tone,.shadow_offset=shadow_offset,.mid_bias=mid_bias};
+            if (correction)
+                lut_params.correction = *correction;
+            lut_params.cm4 = args->cb1_cm4;
+            memcpy(lut_params.shape, args->cb1_tone_shape, sizeof(lut_params.shape));
             ident_t lut = sh_lut(sh, sh_lut_params(
                 .object     = &obj->tone.lut,
                 .var_type   = PL_VAR_FLOAT,
-                .lut_type   = SH_LUT_AUTO,
+                .fmt        = tone_fmt,
+                .lut_type   = authored_lut ? SH_LUT_TEXTURE : SH_LUT_AUTO,
                 .method     = SH_LUT_LINEAR,
                 .width      = tone.lut_size,
                 .comps      = 1,
-                .update     = !pl_tone_map_params_equal(&tone, &obj->tone.params),
-                .dynamic    = tone.input_avg > 0, // dynamic metadata
+                .update     = !pl_tone_map_params_equal(&tone, &obj->tone.params) ||
+                              mapping != obj->tone.mapping ||
+                              compressor.threshold_nits != obj->tone.compressor.threshold_nits ||
+                              compressor.ratio != obj->tone.compressor.ratio ||
+                              compressor.knee_stops != obj->tone.compressor.knee_stops ||
+                              memcmp(&hdr_mapping, &obj->tone.hdr_mapping, sizeof(hdr_mapping)) ||
+                              memcmp(&source_tone, &obj->tone.source_tone, sizeof(source_tone)) ||
+                              (mapping && (mastering_peak != obj->tone.mastering_peak ||
+                                           reference_white != obj->tone.reference_white)) ||
+                              !cb1_curve_equal(&obj->tone.uploaded, &lut_params.correction) ||
+                              (correction && obj->tone.exposure != dt_exposure) ||
+                              obj->tone.cm4.active != lut_params.cm4.active ||
+                              obj->tone.cm4.has_scene_avg != lut_params.cm4.has_scene_avg ||
+                              obj->tone.cm4.min_pq != lut_params.cm4.min_pq ||
+                              obj->tone.cm4.max_pq != lut_params.cm4.max_pq ||
+                              memcmp(lut_params.shape, obj->tone.cb1_shape, sizeof(lut_params.shape)) ||
+                              obj->tone.shadow_offset != shadow_offset || obj->tone.mid_bias != mid_bias,
+                .dynamic    = authored_lut || tone.input_avg_present || tone.input_avg > 0, // editing or dynamic metadata
                 .fill       = fill_tone_lut,
-                .priv       = &tone,
+                .priv       = &lut_params,
             ));
+            if (!valid) {
+                pl_shader_obj_destroy(&obj->tone.lut);
+                SH_FAIL(sh, "CB1 control points are too close on this tone LUT");
+                return;
+            }
+            obj->tone.mapping = mapping;
+            obj->tone.compressor = compressor;
+            obj->tone.hdr_mapping = hdr_mapping;
+            obj->tone.source_tone = source_tone;
+            obj->tone.mastering_peak = mastering_peak;
+            obj->tone.reference_white = reference_white;
+            obj->tone.uploaded = lut_params.correction;
             obj->tone.params = tone;
+            obj->tone.cm4 = lut_params.cm4;
+            memcpy(obj->tone.cb1_shape, lut_params.shape, sizeof(lut_params.shape));
             obj->tone.exposure = dt_exposure;
+            obj->tone.shadow_offset = shadow_offset;
+            obj->tone.mid_bias = mid_bias;
             if (!lut) {
                 SH_FAIL(sh, "Failed generating tone-mapping LUT!");
                 return;
@@ -2375,6 +3946,24 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
             pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_min);
         const float flare_frac = flare_nits / 10000.0f;
         const float film_str = PL_CLAMP(params->film_strength, 0.0f, 2.0f);
+        if (cb1_tone_path) {
+            // The authored CB1 curve maps IPT intensity and keeps its chroma hull.
+            // The upstream default maps each cone channel independently.
+            GLSL("float i_orig = ipt.x; \n");
+            if (use_cr) {
+                GLSL("float ih = clamp(ipt.x, 0.0, 1.0); \n"
+                     "float il = clamp(luma, 0.0, 1.0); \n"
+                     "float detail = ih - il; \n"
+                     "ipt.x = clamp(mix(tone_map(ih), tone_map(il) + detail, "$"), "$", "$"); \n",
+                     SH_FLOAT(params->contrast_recovery),
+                     SH_FLOAT(tone.output_min), SH_FLOAT_DYN(tone.output_max));
+            } else {
+                GLSL("ipt.x = tone_map(ipt.x); \n");
+            }
+            GLSL("vec2 hull = vec2(i_orig, ipt.x); \n"
+                 "hull = ((hull - 6.0) * hull + 9.0) * hull; \n"
+                 "ipt.yz *= min(i_orig / ipt.x, hull.y / hull.x); \n");
+        } else {
         const pl_matrix3x3 lms2rgb_src = pl_ipt_lms2rgb(src_space);
 
         const struct pl_tone_map_constants *tc = &tone.constants;
@@ -2440,6 +4029,47 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
                             (vec3(tm_fl) + tm_r));
 
         ipt_convert(sh, rgb2lms_i, lms2ipt, false);
+
+        }
+    }
+
+    if (preserve_gray)
+        GLSL("float cb1_mapped_neutral = ipt.x;\n");
+
+    if (cb1_neutral_cm29 && need_tone_map) {
+        const ident_t bt2020_lms2rgb = SH_MAT3(pl_ipt_lms2rgb(
+            pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020)));
+        GLSL("vec3 cb1_check_pq = "$" * ipt;                                   \n"
+             "vec3 cb1_check_lms = pow(max(cb1_check_pq, 0.0), vec3(1.0/%f)); \n"
+             "cb1_check_lms = max(cb1_check_lms - vec3(%f), 0.0)              \n"
+             "    / (vec3(%f) - %f * cb1_check_lms);                           \n"
+             "cb1_check_lms = pow(cb1_check_lms, vec3(1.0/%f)) * %f;           \n"
+             "vec3 cb1_check_rgb = "$" * cb1_check_lms;                       \n"
+             "bool cb1_check_no_nan = all(equal(cb1_check_rgb, cb1_check_rgb)); \n",
+             ipt2lms,
+             PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1, 10000 / PL_COLOR_SDR_WHITE,
+             bt2020_lms2rgb);
+        if (cb1_direct_rgb_output) {
+            GLSL("if (cb1_check_no_nan) {                                      \n"
+                 "    color.rgb = clamp(cb1_check_rgb, 0.0, %f);               \n"
+                 "} else {                                                     \n",
+                 params->cb1_neutral_cm29_peak / PL_COLOR_SDR_WHITE);
+        } else {
+            GLSL("if (cb1_check_no_nan && (any(lessThan(cb1_check_rgb, vec3(0.0))) ||\n"
+                 "    any(greaterThan(cb1_check_rgb, vec3(%f))))) {            \n"
+                 "    cb1_check_rgb = clamp(cb1_check_rgb, 0.0, %f);           \n"
+                 "    vec3 cb1_clip_lms = "$" * cb1_check_rgb;                \n"
+                 "    cb1_clip_lms = pow(max(cb1_clip_lms * %f, 0.0), vec3(%f));\n"
+                 "    cb1_clip_lms = (vec3(%f) + %f * cb1_clip_lms)            \n"
+                 "        / (vec3(1.0) + %f * cb1_clip_lms);                    \n"
+                 "    cb1_clip_lms = pow(cb1_clip_lms, vec3(%f));              \n"
+                 "    ipt = "$" * cb1_clip_lms;                               \n"
+                 "}                                                            \n",
+                 params->cb1_neutral_cm29_peak / PL_COLOR_SDR_WHITE,
+                 params->cb1_neutral_cm29_peak / PL_COLOR_SDR_WHITE,
+                 rgb2lms_i, PL_COLOR_SDR_WHITE / 10000, PQ_M1,
+                 PQ_C1, PQ_C2, PQ_C3, PQ_M2, lms2ipt);
+        }
     }
 
     if (need_gamut_map) {
@@ -2492,12 +4122,27 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     }
 
     // Convert IPT back to linear RGB
+    if (SH_PARAMS(sh).cb1_stable_pq) {
+        GLSL("lmspq = "$" * ipt;\nlms = lmspq;\n", ipt2lms);
+        if (preserve_gray)
+            GLSL("if (cb1_gray) lms = vec3(cb1_mapped_neutral);\n");
+        cb1_pq_eotf(sh, "lms");
+        GLSL("lms *= %f;\ncolor.rgb = "$" * lms;\n", 10000 / PL_COLOR_SDR_WHITE, SH_MAT3(lms2rgb));
+    } else {
+        GLSL("lmspq = "$" * ipt;\n", ipt2lms);
+        if (preserve_gray)
+            GLSL("if (cb1_gray) lmspq = vec3(cb1_mapped_neutral);\n");
     ident_t pq_eotf = sh_pq_eotf(sh, 3);
 #pragma GLSL                                                                    \
-    lmspq = $ipt2lms * ipt;                                                     \
     lms = $pq_eotf(lmspq);                                                      \
     lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};                          \
     color.rgb = ${SH_MAT3(lms2rgb)} * lms;
+    }
+
+    if (preserve_gray)
+        GLSL("if (cb1_gray) color.rgb = lms;\n");
+    if (cb1_direct_rgb_output && need_tone_map)
+        GLSL("}\n");
 
     if (params->show_clipping) {
         GLSL("if (clip_hi) {                                                \n"
@@ -2524,8 +4169,46 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     }
 
 done:
+    if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,
+                                 creative && limits_output ? hdr_mapping.target_peak : 0,
+                                 dynamic && limits_output, expansion_bound)) {
+        SH_FAIL(sh,"Failed CB1 display processing");
+        return;
+    }
     pl_shader_delinearize(sh, &dst);
     GLSL("}\n");
+}
+
+void pl_shader_color_map_cb1_curve(pl_shader sh, const struct pl_color_map_params *params,
+                                   const struct pl_color_map_args *args,
+                                   const struct pl_cb1_luminance_curve *curve)
+{
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, 0, 0);
+}
+
+void pl_shader_color_map_cb1_expert(pl_shader sh, const struct pl_color_map_params *params,
+    const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, float shadow_offset)
+{
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, shadow_offset, 0);
+}
+
+void pl_shader_color_map_cb1_expert_mid_contrast(pl_shader sh,
+    const struct pl_color_map_params *params, const struct pl_color_map_args *args,
+    const struct pl_cb1_luminance_curve *curve, float shadow_offset, float mid_bias)
+{
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, shadow_offset, mid_bias);
+}
+
+void pl_shader_color_map_cb1_curve_peak(pl_shader sh, const struct pl_color_map_params *params,
+    const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4])
+{
+    shader_color_map_ex(sh,params,args,curve,peak,rect,0,0);
+}
+
+void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
+                            const struct pl_color_map_args *args)
+{
+    shader_color_map_ex(sh, params, args, NULL, NULL, NULL, 0, 0);
 }
 
 // Backwards compatibility wrapper around `pl_shader_color_map_ex`

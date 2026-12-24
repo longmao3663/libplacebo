@@ -22,6 +22,7 @@
 // value (PL_SHADER_SIG_COLOR).
 
 #include <libplacebo/colorspace.h>
+#include <libplacebo/cb1_processing.h>
 #include <libplacebo/gamut_mapping.h>
 #include <libplacebo/tone_mapping.h>
 #include <libplacebo/shaders.h>
@@ -42,6 +43,36 @@ PL_API void pl_shader_set_alpha(pl_shader sh, struct pl_color_repr *repr,
 // automatically by `pl_shader_decode_color` for PL_COLOR_SYSTEM_DOLBYVISION.
 PL_API void pl_shader_dovi_reshape(pl_shader sh, const struct pl_dovi_metadata *data);
 
+// Reconstruct normalized opponent components, without display-management color
+// conversion. Caller owns their representation and subsequent transport.
+#define PL_HAVE_CB1_DOVI_TRANSPORT 1
+#define PL_HAVE_CB1_PROCESSING 10
+
+// CB1-owned source contract. No decoder objects cross this boundary.
+struct pl_cb1_dovi_processing {
+    uint32_t groups, narrow_components, poly_components;
+    uint8_t bit_depth, denominator;
+    struct pl_cb1_dovi_component components[3];
+    pl_tex mmr_texture;
+    pl_tex pq_texture[2];
+};
+#define PL_CB1_PROCESSING_ABI ((PL_HAVE_CB1_PROCESSING << 16) | (unsigned)sizeof(struct pl_cb1_dovi_processing))
+PL_API unsigned pl_cb1_processing_abi(void);
+// Source subpasses return exact raw BL codes in RGB and EL code in R.
+// Produces the reconstructed integer code replicated in RGB, without normalization.
+PL_API bool pl_shader_dovi_reference_component(pl_shader sh,
+    const struct pl_cb1_dovi_reference *data,int component,pl_shader base,pl_shader enhancement);
+struct pl_frame;
+PL_API bool pl_cb1_dovi_reference_frame_supported(const struct pl_frame *frame, unsigned depth);
+PL_API bool pl_cb1_dovi_reference_prefiltered_supported(const struct pl_frame *frame,
+    unsigned depth, int width, int height);
+
+// Borrowed for shader preparation; null preserves the reference path.
+PL_API void pl_shader_dovi_reconstruct_ex(pl_shader sh, struct pl_color_repr *repr,
+    pl_shader enhancement_layer, const struct pl_cb1_dovi_processing *processing);
+PL_API void pl_shader_dovi_reconstruct(pl_shader sh, struct pl_color_repr *repr,
+                                        pl_shader enhancement_layer);
+
 // Arguments for the `pl_shader_decode_color_ex` call.
 struct pl_color_decode_args {
     // Input color representation. Mutated to reflect the decode. Required.
@@ -56,6 +87,10 @@ struct pl_color_decode_args {
     // Currently only Dolby Vision EL is supported, whose shader returns the
     // EL sample codes as floats.
     pl_shader enhancement_layer;
+    const struct pl_cb1_dovi_processing *cb1_processing;
+    // Return DOVI as lower-clipped linear RGB relative to PL_COLOR_SDR_WHITE.
+    // Ignored for all other color systems. Default false preserves PQ RGB.
+    bool cb1_dovi_linear;
 
     // The primaries of the RGB color space to decode into. Only relevant for
     // PL_COLOR_SYSTEM_XYZ, see `pl_color_repr_decode_params.primaries`.
@@ -361,6 +396,12 @@ struct pl_color_map_params {
     // faster pure GLSL replacements (e.g. clip, linear, saturation).
     bool force_tone_mapping_lut;
 
+    // CB policy opt-in: require actual FP32 tone-LUT storage. Default false
+    // preserves existing callers' automatic format selection. This changes
+    // storage precision only, not the curve or lookup operator. Requires
+    // matching CB-patched headers/library; this is not an upstream ABI field.
+    bool cb1_fp32_tone_lut;
+
     // Visualize the tone-mapping LUT and gamut mapping 3DLUT, in IPT space.
     bool visualize_lut;
 
@@ -383,6 +424,11 @@ struct pl_color_map_params {
     PL_DEPRECATED_IN(v6.269) enum pl_rendering_intent intent; // see `gamut_mapping`
     PL_DEPRECATED_IN(v6.269) enum pl_gamut_mode gamut_mode;   // see `gamut_mapping`
     PL_DEPRECATED_IN(v6.290) float hybrid_mix;                // removed
+
+    // CB1 Expert opt-in: fuse neutral-CM29 clipping into the final gamut map.
+    // Disabled by default. Peak is in nits.
+    bool cb1_neutral_cm29;
+    float cb1_neutral_cm29_peak;
 };
 
 #define PL_COLOR_MAP_DEFAULTS                                   \
@@ -409,6 +455,33 @@ PL_API extern const struct pl_color_map_params pl_color_map_high_quality_params;
 // Execution arguments for the `pl_shader_color_map_ex` call. Distinct from
 // `pl_color_map_params` because it is filled by internally-provided execution
 // metadata, instead of user-tunable aesthetic parameters.
+// Original-light and requested display-light coordinates in cd/m2. The
+// render call borrows this value. The state caches an independent copy.
+struct pl_cb1_luminance_curve {
+    uint64_t revision;
+    unsigned count;
+    float source[16], output[16];
+    const struct pl_cb1_processing *processing; // Borrowed during this render only.
+    // Actual, validated source mastering and explicit artistic reference white.
+    // Required only for managed raw PQ Mastering Relative/inverse mapping.
+    float mastering_peak, reference_white_nits;
+    float mapping_target_nits; // Optional authored target, independent of PQ carrier.
+    struct pl_cb1_compressor compressor;
+    struct pl_cb1_hdr_mapping hdr_mapping;
+#ifdef __cplusplus
+    pl_buf dynamic_peak = nullptr;
+#else
+    pl_buf dynamic_peak;
+#endif
+};
+
+// Source bounds after L3 and Highlight Clipping, before any display clamp.
+struct pl_cb1_cm4 {
+    bool active;
+    bool has_scene_avg; // Distinguish a measured zero from an absent average.
+    uint16_t min_pq, max_pq;
+};
+
 struct pl_color_map_args {
     // Input/output color space for the mapping.
     struct pl_color_space src;
@@ -429,7 +502,27 @@ struct pl_color_map_args {
     // `pl_shader_extract_features`. Optional. No effect if
     // `params->contrast_recovery` is disabled.
     pl_tex feature_map;
+
+    // CB1 Expert opt-in. Explicit forward tone curve in PQ units, independent
+    // of the target signal gamut's black floor. All values are copied during
+    // this call; the caller owns the immutable parameters until it returns.
+    // input_min may describe the display-adapted curve domain (not source
+    // mastering metadata), bounded by output_min.
+    // Requires a state object and a matched rebuilt library/consumer ABI.
+    // PQ units, finite ordered bounds, no legacy param. Only ST2094-10/clip
+    // are admitted. Native LUT
+    // generation still performs its documented scaling/constants inference;
+    // no source/destination metadata is changed to smuggle scene statistics.
+    const struct pl_tone_map_params *cb1_tone_map;
+    // Expert-only signed curve controls: slope, offset, power in [-1,1].
+    // Zero is exactly neutral. Baked into the existing PQ LUT, not RGB SOP.
+    float cb1_tone_shape[3];
+    // Interpret the signed coefficients as CM4 SOP deltas in normalized PQ.
+    struct pl_cb1_cm4 cb1_cm4;
 };
+
+#define PL_CB1_EXPERT_TONE_ABI ((5u << 16) | (unsigned)sizeof(struct pl_color_map_args))
+PL_API unsigned pl_cb1_expert_tone_abi(void);
 
 #define pl_color_map_args(...) (&(struct pl_color_map_args) { __VA_ARGS__ })
 
@@ -439,6 +532,78 @@ struct pl_color_map_args {
 PL_API void pl_shader_color_map_ex(pl_shader sh,
                                    const struct pl_color_map_params *params,
                                    const struct pl_color_map_args *args);
+
+// Opt in to a user luminance correction in the existing color-map stage.
+PL_API void pl_shader_color_map_cb1_curve(pl_shader sh,
+    const struct pl_color_map_params *params, const struct pl_color_map_args *args,
+    const struct pl_cb1_luminance_curve *curve);
+
+// Build the linearly-filtered R32F gain table used by pl_shader_cb1_display_curve.
+// Index u is output luminance encoded in PQ divided by tone->output_max;
+// for a normalized texture coordinate use (u * (entries - 1) + 0.5) / entries.
+// The caller consumes the buffer only for READY; NEUTRAL is a literal identity.
+#define PL_CB1_DISPLAY_LUT_ENTRIES 4096
+enum pl_cb1_display_lut_status {
+    PL_CB1_DISPLAY_LUT_INVALID,
+    PL_CB1_DISPLAY_LUT_NEUTRAL,
+    PL_CB1_DISPLAY_LUT_READY,
+};
+PL_API enum pl_cb1_display_lut_status pl_cb1_display_curve_lut(float *gain, size_t entries,
+    const struct pl_cb1_luminance_curve *authored, const struct pl_tone_map_params *tone);
+
+// Apply optional corrections in target-primary linear light (PL_HDR_NORM).
+// No render dispatch, and no LUT work for identity settings.
+// Relative source-black offset in PQ. Adjusts the existing Expert LUT only.
+PL_API void pl_shader_color_map_cb1_expert(pl_shader sh,
+    const struct pl_color_map_params *params, const struct pl_color_map_args *args,
+    const struct pl_cb1_luminance_curve *curve, float shadow_offset);
+
+// L8 mid-tone slope relative to unity, in [-0.5, 1]. Applied in the
+// existing Expert PQ LUT after the primary shape. Zero is neutral.
+PL_API void pl_shader_color_map_cb1_expert_mid_contrast(pl_shader sh,
+    const struct pl_color_map_params *params, const struct pl_color_map_args *args,
+    const struct pl_cb1_luminance_curve *curve, float shadow_offset, float mid_bias);
+
+PL_API void pl_shader_color_map_cb1_curve_peak(pl_shader sh, const struct pl_color_map_params *params,
+    const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4]);
+
+PL_API void pl_shader_cb1_sample_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_raw_primaries *primaries, const float rect[4]);
+// The second bank samples film after display processing.
+PL_API void pl_shader_cb1_sample_output_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_raw_primaries *primaries, const float rect[4]);
+// The optional third bank samples source luminance before the circuit mapping.
+// Preserve channel ratios when a saturated highlight reaches the dynamic output cap.
+PL_API void pl_shader_cb1_dynamic_cap(pl_shader sh, float nits);
+// Shader must contain video RGB prior to authored tone mapping.
+PL_API void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_color_space *source, bool prelinearized, const float rect[4]);
+PL_API void pl_shader_cb1_sample_source_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_color_space *source, bool prelinearized, const float rect[4]);
+
+// Map BT.2020 SDR linear light with code white at 1 to HDR normalized light.
+PL_API bool pl_shader_cb1_sdr_preset(pl_shader sh, pl_shader_obj *state, enum pl_cb1_base_mode mode);
+
+PL_API bool pl_shader_cb1_apply_processing(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_processing *processing, const struct pl_raw_primaries *primaries,
+    float peak_nits);
+
+// For an owner with an explicit linear ceiling, normalize against exactly
+// the representable ceiling used by that owner; peak_nits is the nominal domain.
+PL_API bool pl_shader_cb1_apply_processing_at_cap(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_processing *processing, const struct pl_raw_primaries *primaries,
+    float peak_nits, float linear_cap);
+PL_API bool pl_shader_cb1_apply_processing_bounded(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_processing *processing, const struct pl_raw_primaries *primaries,
+    float peak_nits, float linear_cap, float creative_peak_nits);
+
+// Apply a post-creative luminance correction in linear display light.
+PL_API bool pl_shader_cb1_display_curve(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_luminance_curve *authored, const struct pl_tone_map_params *tone,
+    const struct pl_raw_primaries *primaries);
+PL_API bool pl_shader_cb1_display_curve_at_cap(pl_shader sh, pl_shader_obj *state,
+    const struct pl_cb1_luminance_curve *authored, const struct pl_tone_map_params *tone,
+    const struct pl_raw_primaries *primaries, float linear_cap);
 
 // Backwards compatibility wrapper around `pl_shader_color_map_ex`
 PL_API void pl_shader_color_map(pl_shader sh, const struct pl_color_map_params *params,
