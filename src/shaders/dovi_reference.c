@@ -4,6 +4,9 @@
 #include <libplacebo/renderer.h>
 #include <math.h>
 #include "mmr_lut.h"
+#ifdef PL_HAVE_D3D11
+#include <libplacebo/d3d11.h>
+#endif
 
 struct reference_mmr_key {
     int64_t coefficients[2][3][3];
@@ -98,16 +101,35 @@ static bool reference_component(pl_shader sh, const struct pl_cb1_dovi_reference
     ident_t add = sh_fresh(sh, "ref_add"), neg = sh_fresh(sh, "ref_neg");
     ident_t mul = sh_fresh(sh, "ref_mul"), shr = sh_fresh(sh, "ref_shr");
     ident_t shl = sh_fresh(sh, "ref_shl"), less = sh_fresh(sh, "ref_less");
-    ident_t qmul = sh_fresh(sh, "ref_q20");
+    ident_t qmul = sh_fresh(sh, "ref_q20"), umul = NULL_IDENT;
+    bool portable_mul = false;
+#ifdef PL_HAVE_D3D11
+    portable_mul = SH_GPU(sh) && pl_d3d11_get(SH_GPU(sh));
+#endif
     GLSLH("uvec2 "$"(uvec2 a,uvec2 b){uint lo=a.x+b.x;return uvec2(lo,a.y+b.y+uint(lo<a.x));}\n", add);
     GLSLH("uvec2 "$"(uvec2 a){return "$"(~a,uvec2(1u,0u));}\n", neg, add);
-    GLSLH("uvec2 "$"(uvec2 a,uint b){uint hi,lo;umulExtended(a.x,b,hi,lo);return uvec2(lo,hi+a.y*b);}\n", mul);
+    if (portable_mul) {
+        umul = sh_fresh(sh, "ref_umul32");
+        // SM5 HLSL lacks these extended multiply builtins. Four 16x16
+        // products, with the middle carry preserved, produce both exact words.
+        GLSLH("uvec2 "$"(uint a,uint b){"
+              "uint a0=a&65535u,a1=a>>16u,b0=b&65535u,b1=b>>16u;"
+              "uint p0=a0*b0,p1=a1*b0,p2=a0*b1,p3=a1*b1;"
+              "uint t=(p0>>16u)+(p1&65535u)+(p2&65535u);"
+              "return uvec2((p0&65535u)|(t<<16u),p3+(p1>>16u)+(p2>>16u)+(t>>16u));}\n", umul);
+        GLSLH("uvec2 "$"(uvec2 a,uint b){uvec2 p="$"(a.x,b);p.y+=a.y*b;return p;}\n", mul, umul);
+    } else {
+        GLSLH("uvec2 "$"(uvec2 a,uint b){uint hi,lo;umulExtended(a.x,b,hi,lo);return uvec2(lo,hi+a.y*b);}\n", mul);
+    }
     GLSLH("uvec2 "$"(uvec2 a,uint s){if(s==0u)return a;if(s<32u)return uvec2((a.x>>s)|(a.y<<(32u-s)),uint(int(a.y)>>int(s)));"
           "if(s<64u)return uvec2(uint(int(a.y)>>int(s-32u)),uint(int(a.y)>>31));return uvec2(uint(int(a.y)>>31));}\n", shr);
     GLSLH("uvec2 "$"(uvec2 a,uint s){if(s==0u)return a;if(s<32u)return uvec2(a.x<<s,(a.y<<s)|(a.x>>(32u-s)));"
           "if(s<64u)return uvec2(0u,a.x<<(s-32u));return uvec2(0u);}\n", shl);
     GLSLH("bool "$"(uvec2 a,uvec2 b){return int(a.y)<int(b.y)||(a.y==b.y&&a.x<b.x);}\n", less);
-    GLSLH("uint "$"(uint a,uint b){uint hi,lo;umulExtended(a,b,hi,lo);return (hi<<12u)|(lo>>20u);}\n", qmul);
+    if (portable_mul)
+        GLSLH("uint "$"(uint a,uint b){uvec2 p="$"(a,b);return (p.y<<12u)|(p.x>>20u);}\n", qmul, umul);
+    else
+        GLSLH("uint "$"(uint a,uint b){uint hi,lo;umulExtended(a,b,hi,lo);return (hi<<12u)|(lo>>20u);}\n", qmul);
 
     uint32_t lows[3], highs[3], pivots[9];
     for (int c = 0; c < 3; c++) {
@@ -143,8 +165,12 @@ static bool reference_component(pl_shader sh, const struct pl_cb1_dovi_reference
     ident_t coefficient_mul=mul;
     if (narrow) {
         coefficient_mul=sh_fresh(sh,"ref_coefficient_mul");
-        GLSLH("uvec2 "$"(uvec2 a,uint b){int hi,lo;imulExtended(int(a.x),int(b),hi,lo);"
-              "return uvec2(uint(lo),uint(hi));}\n",coefficient_mul);
+        if (portable_mul)
+            GLSLH("uvec2 "$"(uvec2 a,uint b){uvec2 p="$"(a.x,b);"
+                  "p.y-=(int(a.x)<0?b:0u)+(int(b)<0?a.x:0u);return p;}\n",coefficient_mul,umul);
+        else
+            GLSLH("uvec2 "$"(uvec2 a,uint b){int hi,lo;imulExtended(int(a.x),int(b),hi,lo);"
+                  "return uvec2(uint(lo),uint(hi));}\n",coefficient_mul);
     }
     if (!has_color) GLSL("vec4 color;\n");
     GLSL("{uvec3 s=clamp(uvec3(round("$"().rgb)),"$","$");uvec2 accumulator=uvec2(0u);\n", bl_signal, lower, upper);
